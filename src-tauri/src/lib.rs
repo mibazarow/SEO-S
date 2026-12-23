@@ -1,0 +1,128 @@
+mod agent;
+mod analyzer;
+mod audit;
+mod browser;
+mod commands;
+mod context;
+mod error;
+mod llm;
+mod mcp;
+mod net;
+mod report;
+mod skills;
+mod store;
+mod summary;
+mod tools;
+mod urls;
+mod workspace;
+
+use std::collections::HashMap;
+use std::sync::atomic::AtomicBool;
+use std::sync::{Arc, Mutex};
+
+use tauri::Manager;
+
+use crate::error::AppError;
+use crate::mcp::McpManager;
+use crate::store::Store;
+use crate::workspace::Workarea;
+
+pub struct AppState {
+    pub workarea: Workarea,
+    pub store: Arc<Store>,
+    pub mcp: Arc<McpManager>,
+    pub audits: Arc<Mutex<HashMap<i64, Arc<AtomicBool>>>>,
+    pub tasks: Arc<Mutex<HashMap<i64, Arc<AtomicBool>>>>,
+}
+
+fn init_state(app: &tauri::App) -> Result<AppState, AppError> {
+    let workarea = Workarea::detect();
+    workarea.ensure()?;
+    let store = Arc::new(Store::open(&workarea.db_path(), &workarea.backups_dir())?);
+    let aborted = store.mark_running_audits_aborted().unwrap_or(0);
+    if aborted > 0 {
+        workarea.log(&format!("прервано незавершённых аудитов при старте: {aborted}"));
+    }
+
+    let resource_dir = app.path().resource_dir().ok();
+    // Встроенный Chromium: ресурс из поставки или системный Chrome.
+    if let Some(root) = resource_dir.as_ref() {
+        let candidates = [
+            root.join("resources/browser/chrome-headless-shell-mac-arm64/chrome-headless-shell"),
+            root.join("browser/chrome-headless-shell-mac-arm64/chrome-headless-shell"),
+        ];
+        for candidate in candidates {
+            if candidate.is_file() {
+                browser::set_browser_path(candidate);
+                break;
+            }
+        }
+    }
+    if let Ok(settings) = workarea.load_settings() {
+        if let Some(path) = settings.browser_path {
+            let path = std::path::PathBuf::from(path);
+            if path.is_file() {
+                browser::set_browser_path(path);
+            }
+        }
+    }
+
+    match skills::sync_skills(&store, &workarea, resource_dir.as_deref()) {
+        Ok(count) => workarea.log(&format!("синхронизировано скиллов: {count}")),
+        Err(error) => workarea.log(&format!("ошибка синхронизации скиллов: {error}")),
+    }
+
+    Ok(AppState {
+        workarea,
+        store,
+        mcp: Arc::new(McpManager::new()),
+        audits: Arc::new(Mutex::new(HashMap::new())),
+        tasks: Arc::new(Mutex::new(HashMap::new())),
+    })
+}
+
+#[cfg_attr(mobile, tauri::mobile_entry_point)]
+pub fn run() {
+    tauri::Builder::default()
+        .plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| {
+            if let Some(window) = app.get_webview_window("main") {
+                let _ = window.set_focus();
+            }
+        }))
+        .plugin(tauri_plugin_dialog::init())
+        .setup(|app| {
+            let state = init_state(app).map_err(|error| -> Box<dyn std::error::Error> {
+                Box::new(std::io::Error::new(std::io::ErrorKind::Other, error.to_string()))
+            })?;
+            app.manage(state);
+            Ok(())
+        })
+        .invoke_handler(tauri::generate_handler![
+            commands::workspace_status,
+            commands::settings_get,
+            commands::settings_save,
+            commands::models_list,
+            commands::sessions_list,
+            commands::session_get,
+            commands::session_create,
+            commands::session_rename,
+            commands::session_delete,
+            commands::session_messages,
+            commands::chat_send,
+            commands::chat_cancel,
+            commands::audit_start,
+            commands::audit_cancel,
+            commands::audits_list,
+            commands::findings_list,
+            commands::finding_set_status,
+            commands::documents_list,
+            commands::document_save_as,
+            commands::skills_list,
+            commands::skill_set_enabled,
+            commands::skill_save_command,
+            commands::components_check,
+            commands::default_dirs,
+        ])
+        .run(tauri::generate_context!())
+        .expect("ошибка запуска SEO-S");
+}

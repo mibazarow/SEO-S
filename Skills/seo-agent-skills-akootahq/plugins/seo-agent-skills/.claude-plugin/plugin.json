@@ -1,0 +1,34 @@
+{
+  "name": "an10-seo-skills",
+  "displayName": "Agent Number 10 SEO Skills",
+  "version": "0.2.8",
+  "description": "SEO and AI search (AEO/GEO) audits that end in a pull request, with each fix checked on the live site. Connect Agent Number 10 to see what the major AI assistants say about you, before and after.",
+  "author": {
+    "name": "Agent Number 10",
+    "url": "https://agentnumber10.com"
+  },
+  "homepage": "https://github.com/akootahq/seo-agent-skills",
+  "repository": "https://github.com/akootahq/seo-agent-skills",
+  "license": "MIT",
+  "privacyPolicyUrl": "https://agentnumber10.com/privacy",
+  "termsOfServiceUrl": "https://agentnumber10.com/terms",
+  "supportUrl": "https://github.com/akootahq/seo-agent-skills/issues",
+  "documentationUrl": "https://agentnumber10.com/tools/seo-agent-skills",
+  "keywords": [
+    "seo",
+    "seo-audit",
+    "aeo",
+    "geo",
+    "ai-visibility",
+    "ai-search",
+    "technical-seo",
+    "agent-skills"
+  ],
+  "skills": "./skills",
+  "mcpServers": {
+    "agentnumber10": {
+      "type": "http",
+      "url": "https://app.agentnumber10.com/mcp"
+    }
+  }
+}

@@ -1,0 +1,188 @@
+<!doctype html>
+<html lang="ru">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>SEO-S</title>
+    <link rel="stylesheet" href="/src/styles.css" />
+    <script type="module" src="/src/main.ts" defer></script>
+  </head>
+  <body>
+    <div id="toast" class="toast" hidden></div>
+
+    <section id="onboarding" class="onboarding" hidden>
+      <div class="onboarding-card">
+        <div class="brand-row"><span class="brand-mark">S</span><span class="brand-name">SEO-S</span></div>
+        <p class="eyebrow">Подключение модели</p>
+        <h1>С чего начнём?</h1>
+        <p class="lead">Подключите OpenAI-совместимый API. Ключ хранится только в локальном файле секретов на этом компьютере.</p>
+        <p class="note">Лучше выбирать фронтирные модели с поддержкой вызова инструментов (tool calling) и большим окном контекста. Локальные модели тоже подойдут, если это проверенный сервер.</p>
+        <form id="onboarding-form" class="stack">
+          <label>API endpoint
+            <input id="ob-endpoint" autocomplete="off" spellcheck="false" placeholder="https://api.example.com/v1" required />
+          </label>
+          <label>API key
+            <input id="ob-key" type="password" autocomplete="off" spellcheck="false" placeholder="sk-…" />
+          </label>
+          <div class="row gap">
+            <button type="button" id="ob-load-models" class="btn secondary">Загрузить модели</button>
+            <span id="ob-models-status" class="hint">Сначала укажите endpoint и ключ.</span>
+          </div>
+          <label id="ob-model-row">Модель
+            <select id="ob-model"></select>
+          </label>
+          <label id="ob-model-manual-row" hidden>Имя модели вручную
+            <input id="ob-model-manual" autocomplete="off" spellcheck="false" placeholder="например, deepseek-chat" />
+          </label>
+          <label>Максимум контекста, токенов
+            <input id="ob-context" type="number" min="1024" step="1" value="240000" />
+          </label>
+          <p id="ob-context-hint" class="hint">Если провайдер не сообщил окно контекста — оставьте 240 000, можно поправить.</p>
+          <p id="ob-error" class="error" hidden></p>
+          <button type="submit" id="ob-submit" class="btn primary">Сохранить и начать</button>
+        </form>
+        <p class="footnote">Локально на этом компьютере. Телеметрии нет.</p>
+      </div>
+    </section>
+
+    <div id="main" class="main-layout" hidden>
+      <aside class="sidebar">
+        <div class="sidebar-head">
+          <div class="brand-row small"><span class="brand-mark">S</span><span class="brand-name">SEO-S</span></div>
+          <button id="btn-new-session" class="btn primary full">+ Новая сессия</button>
+          <form id="new-session-form" class="new-session-form" hidden>
+            <input id="new-session-url" placeholder="https://example.com" autocomplete="off" spellcheck="false" />
+            <div class="row gap">
+              <button type="submit" class="btn primary small">Начать аудит</button>
+              <button type="button" id="new-session-cancel" class="btn ghost small">Отмена</button>
+            </div>
+            <p class="hint">Сначала откроется чат, агент проверит сайт и соберёт отчёт.</p>
+          </form>
+          <input id="session-search" type="search" placeholder="Поиск по сессиям" aria-label="Поиск по сессиям" />
+        </div>
+        <ul id="session-list" class="session-list"></ul>
+        <div class="sidebar-foot">
+          <div id="sidebar-status" class="sidebar-status"></div>
+        </div>
+      </aside>
+
+      <main class="content">
+        <header class="topbar">
+          <div class="topbar-title">
+            <h1 id="current-domain">Выберите сессию</h1>
+            <span id="current-url" class="hint"></span>
+          </div>
+          <div class="topbar-actions">
+            <span id="model-badge" class="badge"></span>
+          </div>
+        </header>
+
+        <div id="audit-panel" class="audit-panel" hidden>
+          <div class="audit-top">
+            <strong id="audit-stage">Аудит</strong>
+            <span id="audit-message" class="hint"></span>
+            <button id="audit-stop" class="btn danger small">Стоп</button>
+          </div>
+          <div class="progress"><div id="audit-progress-bar" class="progress-bar"></div></div>
+          <div id="audit-counters" class="audit-counters"></div>
+          <div id="audit-current-url" class="hint mono"></div>
+        </div>
+
+        <nav class="tabs">
+          <button class="tab active" data-tab="chat">Чат</button>
+          <button class="tab" data-tab="problems">Проблемы <span id="problems-count" class="tab-count">0</span></button>
+          <button class="tab" data-tab="documents">Документы <span id="documents-count" class="tab-count">0</span></button>
+          <button class="tab" data-tab="settings">Настройки</button>
+        </nav>
+
+        <section id="tab-chat" class="tab-panel active">
+          <div id="messages" class="messages"></div>
+          <div id="stream-bubble" class="message assistant streaming" hidden></div>
+          <div id="activity" class="activity" hidden></div>
+          <form id="chat-form" class="composer">
+            <textarea id="chat-input" rows="2" placeholder="Напишите агенту: вопрос по аудиту, «переанализируй», «проверь все товары»…" disabled></textarea>
+            <div class="composer-actions">
+              <span id="chat-status" class="hint"></span>
+              <div class="row gap">
+                <button type="button" id="chat-stop" class="btn danger small" hidden>Стоп</button>
+                <button type="submit" id="chat-send" class="btn primary" disabled>Отправить</button>
+              </div>
+            </div>
+          </form>
+        </section>
+
+        <section id="tab-problems" class="tab-panel">
+          <div class="panel-toolbar">
+            <select id="problems-status">
+              <option value="">Все статусы</option>
+              <option value="open" selected>Открытые</option>
+              <option value="fixed">Исправленные</option>
+              <option value="ignored">Исключённые</option>
+            </select>
+            <button id="problems-refresh" class="btn secondary small">Обновить</button>
+            <button id="problems-pdf" class="btn secondary small">Сформировать PDF</button>
+          </div>
+          <div id="problems-list" class="findings-list"></div>
+        </section>
+
+        <section id="tab-documents" class="tab-panel">
+          <div class="panel-toolbar">
+            <button id="documents-refresh" class="btn secondary small">Обновить</button>
+            <span id="pdf-default-dir" class="hint"></span>
+          </div>
+          <div id="documents-list" class="documents-list"></div>
+        </section>
+
+        <section id="tab-settings" class="tab-panel">
+          <div class="settings-grid">
+            <div class="card">
+              <h2>Модель</h2>
+              <form id="settings-form" class="stack">
+                <label>API endpoint <input id="set-endpoint" autocomplete="off" spellcheck="false" /></label>
+                <label>API key <input id="set-key" type="password" autocomplete="off" spellcheck="false" /></label>
+                <div class="row gap">
+                  <button type="button" id="set-load-models" class="btn secondary small">Загрузить модели</button>
+                  <span id="set-models-status" class="hint"></span>
+                </div>
+                <label>Модель
+                  <select id="set-model"></select>
+                </label>
+                <label>Имя модели вручную <input id="set-model-manual" autocomplete="off" spellcheck="false" /></label>
+                <label>Окно контекста, токенов <input id="set-context" type="number" min="1024" step="1" /></label>
+                <label>Страниц на шаблон для глубокой проверки <input id="set-sample" type="number" min="1" max="10" step="1" /></label>
+                <label>Путь к Scrapling MCP (опционально) <input id="set-scrapling" autocomplete="off" spellcheck="false" placeholder="оставьте пустым для встроенного" /></label>
+                <label>Папка сохранения PDF по умолчанию <input id="set-pdf-dir" autocomplete="off" spellcheck="false" placeholder="Рабочий стол" /></label>
+                <p id="set-error" class="error" hidden></p>
+                <div class="row gap">
+                  <button type="submit" class="btn primary">Сохранить настройки</button>
+                  <button type="button" id="set-check" class="btn secondary">Проверить компоненты</button>
+                </div>
+              </form>
+              <pre id="components-report" class="components-report" hidden></pre>
+            </div>
+            <div class="card">
+              <h2>Скиллы <span id="skills-count" class="hint"></span></h2>
+              <input id="skills-search" type="search" placeholder="Поиск по скиллам" />
+              <div id="skills-list" class="skills-list"></div>
+              <details class="add-skill">
+                <summary>Добавить свой SKILL.md</summary>
+                <form id="add-skill-form" class="stack">
+                  <label>Имя латиницей <input id="add-skill-name" autocomplete="off" placeholder="my-seo-skill" /></label>
+                  <label>Содержимое SKILL.md
+                    <textarea id="add-skill-content" rows="6" placeholder="---&#10;name: my-seo-skill&#10;description: ...&#10;---&#10;Инструкции..."></textarea>
+                  </label>
+                  <button type="submit" class="btn secondary small">Сохранить скилл</button>
+                </form>
+              </details>
+            </div>
+            <div class="card">
+              <h2>Рабочая область</h2>
+              <dl id="workspace-facts" class="facts"></dl>
+              <button id="refresh-status" class="btn secondary small">Обновить</button>
+            </div>
+          </div>
+        </section>
+      </main>
+    </div>
+  </body>
+</html>

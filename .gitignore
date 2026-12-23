@@ -1,0 +1,8 @@
+node_modules/
+ui/dist/
+src-tauri/target/
+src-tauri/gen/
+.DS_Store
+*.log
+src-tauri/resources/browser/chrome-headless-shell-*/
+src-tauri/resources/scrapling/scrapling-mcp*

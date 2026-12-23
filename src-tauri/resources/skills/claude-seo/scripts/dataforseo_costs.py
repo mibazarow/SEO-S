@@ -1,0 +1,968 @@
+#!/usr/bin/env python3
+"""
+DataForSEO API cost estimation, approval, and budget tracking.
+
+Provides cost-aware guardrails for DataForSEO API usage:
+- Estimate costs before API calls
+- Threshold-based approval workflow
+- Session and daily budget tracking
+- Spending history and summaries
+
+Config: ~/.config/claude-seo/dataforseo-costs.json
+Ledger: ~/.config/claude-seo/dataforseo-ledger.json
+Set CLAUDE_SEO_CONFIG_DIR to point both somewhere else (used by the tests).
+
+Usage:
+    python dataforseo_costs.py estimate <endpoint> [--count N] [--items N]
+    python dataforseo_costs.py check <endpoint> [--count N] [--items N]
+    python dataforseo_costs.py log <endpoint> <cost> [--note TEXT]
+    python dataforseo_costs.py summary [--days N]
+    python dataforseo_costs.py today
+    python dataforseo_costs.py config [--mode always|threshold|none] [--threshold AMOUNT] [--daily-limit AMOUNT]
+    python dataforseo_costs.py reset
+
+<endpoint> is a v3 path such as /v3/serp/google/organic/live/advanced or a
+dataforseo-mcp-server 2.8.10 tool name such as serp_organic_live_advanced.
+
+Original concept: Matej Marjanovic (Pro Hub Challenge)
+Security fixes: config path corrected to ~/.config/claude-seo/
+"""
+
+import argparse
+import json
+import math
+import os
+import sys
+import tempfile
+from contextlib import contextmanager
+from datetime import date, datetime, timedelta, timezone
+from pathlib import Path
+
+try:
+    import fcntl
+except ImportError:
+    fcntl = None
+
+try:
+    import msvcrt
+except ImportError:
+    msvcrt = None
+
+# ----- paths -----
+# CLAUDE_SEO_CONFIG_DIR lets tests (and anyone running an isolated budget) point
+# the ledger somewhere other than the real one. Resolved at import.
+CONFIG_DIR = Path(
+    os.environ.get("CLAUDE_SEO_CONFIG_DIR") or Path.home() / ".config" / "claude-seo"
+)
+CONFIG_FILE = CONFIG_DIR / "dataforseo-costs.json"
+LEDGER_FILE = CONFIG_DIR / "dataforseo-ledger.json"
+LOCK_FILE = CONFIG_DIR / "dataforseo-ledger.lock"
+
+# ----- cost table (USD) -----
+# Keyed on the DataForSEO v3 endpoint path, which is what DataForSEO bills and
+# what dataforseo-mcp-server 3.x takes as `path` in `api_request`.
+#
+# Source: the per-API pages under https://dataforseo.com/pricing, read
+# 2026-11-15 and re-checked 2026-12-12. Live mode unless noted; merchant
+# entries use the standard queue, because scripts/dataforseo_merchant.py posts
+# tasks there. The free lookup endpoints (locations, available_filters, LLM
+# models, Google Trends categories) are not on the pricing pages; they stay at
+# 0, as in v2.7.0.
+#
+# Each entry has one of two shapes:
+#   {"task": T, "item": I}    T per task plus I per returned item/row
+#   {"task": T, "block": N}   T per started block of N results (SERP-style;
+#                             depth is rounded up to the next block)
+# A price that is per task only is {"task": T, "item": 0}.
+#
+# Paid parameters are not modelled: search operators (x5), pixel rankings or
+# AI Overview (+1 base) and people_also_ask_click_depth (extra per click) on
+# SERP, include_clickstream_data (x2) on Labs,
+# enable_javascript / enable_browser_rendering and similar on On-Page. The
+# billed amount is the `cost` field of the real response; with
+# dataforseo-mcp-server 3.x it is returned only when `noAiMode` is true.
+COST_TABLE = {
+    # SERP API (live). Organic and regular cost the same per SERP of 10 results;
+    # images per SERP of 100; YouTube organic and comments per 20.
+    "/v3/serp/google/locations": {"task": 0.0, "item": 0},
+    "/v3/serp/google/organic/live/advanced": {"task": 0.002, "block": 10},
+    "/v3/serp/google/organic/live/regular": {"task": 0.002, "block": 10},
+    "/v3/serp/google/images/live/advanced": {"task": 0.002, "block": 100},
+    "/v3/serp/youtube/locations": {"task": 0.0, "item": 0},
+    "/v3/serp/youtube/organic/live/advanced": {"task": 0.002, "block": 20},
+    "/v3/serp/youtube/video_info/live/advanced": {"task": 0.006, "item": 0},
+    "/v3/serp/youtube/video_comments/live/advanced": {"task": 0.002, "block": 20},
+    "/v3/serp/youtube/video_subtitles/live/advanced": {"task": 0.006, "item": 0},
+    # Keywords Data API (billed for setting the task; Google Ads search_volume
+    # takes up to 1,000 keywords, the Trends endpoints up to 5)
+    "/v3/keywords_data/google_ads/locations": {"task": 0.0, "item": 0},
+    "/v3/keywords_data/google_ads/search_volume/live": {"task": 0.09, "item": 0},
+    "/v3/keywords_data/google_trends/categories/live": {"task": 0.0, "item": 0},
+    "/v3/keywords_data/google_trends/explore/live": {"task": 0.011, "item": 0},
+    "/v3/keywords_data/dataforseo_trends/demography/live": {"task": 0.0024, "item": 0},
+    "/v3/keywords_data/dataforseo_trends/explore/live": {"task": 0.0012, "item": 0},
+    "/v3/keywords_data/dataforseo_trends/subregion_interests/live": {"task": 0.0024, "item": 0},
+    # DataForSEO Labs API (Google): the default rate is $0.012 per task plus
+    # $0.00012 per item; historical_rank_overview and historical_serps are the
+    # pricing page's exceptions (search_intent bills per keyword at the default).
+    "/v3/dataforseo_labs/available_filters": {"task": 0.0, "item": 0},
+    "/v3/dataforseo_labs/google/bulk_keyword_difficulty/live": {"task": 0.012, "item": 0.00012},
+    "/v3/dataforseo_labs/google/bulk_traffic_estimation/live": {"task": 0.012, "item": 0.00012},
+    "/v3/dataforseo_labs/google/competitors_domain/live": {"task": 0.012, "item": 0.00012},
+    "/v3/dataforseo_labs/google/domain_intersection/live": {"task": 0.012, "item": 0.00012},
+    "/v3/dataforseo_labs/google/domain_rank_overview/live": {"task": 0.012, "item": 0.00012},
+    "/v3/dataforseo_labs/google/historical_keyword_data/live": {"task": 0.012, "item": 0.00012},
+    "/v3/dataforseo_labs/google/historical_rank_overview/live": {"task": 0.12, "item": 0.0012},
+    "/v3/dataforseo_labs/google/historical_serps/live": {"task": 0.0, "item": 0.00012},
+    "/v3/dataforseo_labs/google/keyword_ideas/live": {"task": 0.012, "item": 0.00012},
+    "/v3/dataforseo_labs/google/keyword_overview/live": {"task": 0.012, "item": 0.00012},
+    "/v3/dataforseo_labs/google/keywords_for_site/live": {"task": 0.012, "item": 0.00012},
+    "/v3/dataforseo_labs/google/keyword_suggestions/live": {"task": 0.012, "item": 0.00012},
+    "/v3/dataforseo_labs/google/page_intersection/live": {"task": 0.012, "item": 0.00012},
+    "/v3/dataforseo_labs/google/ranked_keywords/live": {"task": 0.012, "item": 0.00012},
+    "/v3/dataforseo_labs/google/related_keywords/live": {"task": 0.012, "item": 0.00012},
+    "/v3/dataforseo_labs/google/relevant_pages/live": {"task": 0.012, "item": 0.00012},
+    "/v3/dataforseo_labs/google/search_intent/live": {"task": 0.012, "item": 0.00012},
+    "/v3/dataforseo_labs/google/serp_competitors/live": {"task": 0.012, "item": 0.00012},
+    "/v3/dataforseo_labs/google/subdomains/live": {"task": 0.012, "item": 0.00012},
+    "/v3/dataforseo_labs/google/top_searches/live": {"task": 0.012, "item": 0.00012},
+    # On-Page API
+    "/v3/on_page/instant_pages": {"task": 0.00015, "item": 0},
+    "/v3/on_page/content_parsing/live": {"task": 0.00015, "item": 0},
+    "/v3/on_page/lighthouse/live/json": {"task": 0.005, "item": 0},
+    # Backlinks API: one rate for every /backlinks/* endpoint, $0.024 per task
+    # plus $0.000036 per row (summary returns one row per target; the bulk
+    # endpoints one row per target, up to 1,000 targets)
+    "/v3/backlinks/available_filters": {"task": 0.0, "item": 0},
+    "/v3/backlinks/summary/live": {"task": 0.024, "item": 0.000036},
+    "/v3/backlinks/backlinks/live": {"task": 0.024, "item": 0.000036},
+    "/v3/backlinks/anchors/live": {"task": 0.024, "item": 0.000036},
+    "/v3/backlinks/referring_domains/live": {"task": 0.024, "item": 0.000036},
+    "/v3/backlinks/referring_networks/live": {"task": 0.024, "item": 0.000036},
+    "/v3/backlinks/bulk_backlinks/live": {"task": 0.024, "item": 0.000036},
+    "/v3/backlinks/bulk_new_lost_backlinks/live": {"task": 0.024, "item": 0.000036},
+    "/v3/backlinks/bulk_new_lost_referring_domains/live": {"task": 0.024, "item": 0.000036},
+    "/v3/backlinks/bulk_pages_summary/live": {"task": 0.024, "item": 0.000036},
+    "/v3/backlinks/bulk_ranks/live": {"task": 0.024, "item": 0.000036},
+    "/v3/backlinks/bulk_referring_domains/live": {"task": 0.024, "item": 0.000036},
+    "/v3/backlinks/bulk_spam_score/live": {"task": 0.024, "item": 0.000036},
+    "/v3/backlinks/competitors/live": {"task": 0.024, "item": 0.000036},
+    "/v3/backlinks/domain_intersection/live": {"task": 0.024, "item": 0.000036},
+    "/v3/backlinks/domain_pages/live": {"task": 0.024, "item": 0.000036},
+    "/v3/backlinks/domain_pages_summary/live": {"task": 0.024, "item": 0.000036},
+    "/v3/backlinks/page_intersection/live": {"task": 0.024, "item": 0.000036},
+    "/v3/backlinks/timeseries_new_lost_summary/live": {"task": 0.024, "item": 0.000036},
+    "/v3/backlinks/timeseries_summary/live": {"task": 0.024, "item": 0.000036},
+    # Domain Analytics API (domain_technologies is a flat $0.012 per task)
+    "/v3/domain_analytics/technologies/available_filters": {"task": 0.0, "item": 0},
+    "/v3/domain_analytics/technologies/domain_technologies/live": {"task": 0.012, "item": 0},
+    "/v3/domain_analytics/whois/available_filters": {"task": 0.0, "item": 0},
+    "/v3/domain_analytics/whois/overview/live": {"task": 0.12, "item": 0.0012},
+    # Content Analysis API: search and phrase_trends are $0.024 per task plus
+    # $0.000036 per row; summary is billed for setting the task only
+    "/v3/content_analysis/search/live": {"task": 0.024, "item": 0.000036},
+    "/v3/content_analysis/summary/live": {"task": 0.024, "item": 0},
+    "/v3/content_analysis/phrase_trends/live": {"task": 0.024, "item": 0.000036},
+    # Business Data API
+    "/v3/business_data/business_listings/available_filters": {"task": 0.0, "item": 0},
+    "/v3/business_data/business_listings/search/live": {"task": 0.012, "item": 0.00036},
+    # AI Optimization API. LLM Mentions: $0.1 per task plus $0.001 per row for
+    # every /llm_mentions/* endpoint. LLM Responses: $0.0006 plus the LLM
+    # provider's own charge, which the pricing page does not list, so 0.05 is an
+    # unverified estimate and these calls always need approval
+    # (UNVERIFIED_PRICE_ENDPOINTS). AI Keyword Search Volume: $0.01 + $0.0001 per keyword
+    # (the pricing page announces $0.02 + $0.0002 from 2027-01-13).
+    "/v3/ai_optimization/chat_gpt/llm_scraper/locations": {"task": 0.0, "item": 0},
+    "/v3/ai_optimization/chat_gpt/llm_scraper/live/advanced": {"task": 0.004, "item": 0},
+    "/v3/ai_optimization/ai_keyword_data/locations_and_languages": {"task": 0.0, "item": 0},
+    "/v3/ai_optimization/ai_keyword_data/keywords_search_volume/live": {"task": 0.01, "item": 0.0001},
+    "/v3/ai_optimization/llm_mentions/available_filters": {"task": 0.0, "item": 0},
+    "/v3/ai_optimization/llm_mentions/locations_and_languages": {"task": 0.0, "item": 0},
+    "/v3/ai_optimization/llm_mentions/search/live": {"task": 0.1, "item": 0.001},
+    "/v3/ai_optimization/llm_mentions/top_domains/live": {"task": 0.1, "item": 0.001},
+    "/v3/ai_optimization/llm_mentions/top_pages/live": {"task": 0.1, "item": 0.001},
+    "/v3/ai_optimization/llm_mentions/aggregated_metrics/live": {"task": 0.1, "item": 0.001},
+    "/v3/ai_optimization/llm_mentions/cross_aggregated_metrics/live": {"task": 0.1, "item": 0.001},
+    "/v3/ai_optimization/chat_gpt/llm_responses/models": {"task": 0.0, "item": 0},
+    "/v3/ai_optimization/chat_gpt/llm_responses/live": {"task": 0.05, "item": 0},
+    "/v3/ai_optimization/claude/llm_responses/models": {"task": 0.0, "item": 0},
+    "/v3/ai_optimization/claude/llm_responses/live": {"task": 0.05, "item": 0},
+    "/v3/ai_optimization/gemini/llm_responses/models": {"task": 0.0, "item": 0},
+    "/v3/ai_optimization/gemini/llm_responses/live": {"task": 0.05, "item": 0},
+    "/v3/ai_optimization/perplexity/llm_responses/models": {"task": 0.0, "item": 0},
+    "/v3/ai_optimization/perplexity/llm_responses/live": {"task": 0.05, "item": 0},
+    # Merchant API (standard queue)
+    "/v3/merchant/google/products/task_post": {"task": 0.001, "block": 40},
+    "/v3/merchant/google/sellers/task_post": {"task": 0.001, "block": 10},
+    "/v3/merchant/amazon/products/task_post": {"task": 0.0015, "block": 100},
+}
+
+# Names used with dataforseo-mcp-server 2.8.10 (the version the installers pin)
+# and in skill texts, so callers that pass them keep hitting the budget gate.
+# The paths come from the 2.8.10 package source. Tools that take a parameter in
+# the path map to one representative: serp_locations to google, and the
+# llm_responses tools to chat_gpt (every LLM is priced the same here).
+# serp_google_images_live_regular has no v3 endpoint (images is advanced or
+# html only) and is no longer priced.
+V2_ALIASES = {
+    "serp_locations": "/v3/serp/google/locations",
+    "serp_organic_live_advanced": "/v3/serp/google/organic/live/advanced",
+    "serp_organic_live_regular": "/v3/serp/google/organic/live/regular",
+    "serp_google_images_live_advanced": "/v3/serp/google/images/live/advanced",
+    "serp_youtube_locations": "/v3/serp/youtube/locations",
+    "serp_youtube_organic_live_advanced": "/v3/serp/youtube/organic/live/advanced",
+    "serp_youtube_video_info_live_advanced": "/v3/serp/youtube/video_info/live/advanced",
+    "serp_youtube_video_comments_live_advanced": "/v3/serp/youtube/video_comments/live/advanced",
+    "serp_youtube_video_subtitles_live_advanced": "/v3/serp/youtube/video_subtitles/live/advanced",
+    "kw_data_google_ads_locations": "/v3/keywords_data/google_ads/locations",
+    "kw_data_google_ads_search_volume": "/v3/keywords_data/google_ads/search_volume/live",
+    "kw_data_google_trends_categories": "/v3/keywords_data/google_trends/categories/live",
+    "kw_data_google_trends_explore": "/v3/keywords_data/google_trends/explore/live",
+    "kw_data_dfs_trends_demography": "/v3/keywords_data/dataforseo_trends/demography/live",
+    "kw_data_dfs_trends_explore": "/v3/keywords_data/dataforseo_trends/explore/live",
+    "kw_data_dfs_trends_subregion_interests": "/v3/keywords_data/dataforseo_trends/subregion_interests/live",
+    "dataforseo_labs_available_filters": "/v3/dataforseo_labs/available_filters",
+    "dataforseo_labs_bulk_keyword_difficulty": "/v3/dataforseo_labs/google/bulk_keyword_difficulty/live",
+    "dataforseo_labs_bulk_traffic_estimation": "/v3/dataforseo_labs/google/bulk_traffic_estimation/live",
+    "dataforseo_labs_google_competitors_domain": "/v3/dataforseo_labs/google/competitors_domain/live",
+    "dataforseo_labs_google_domain_intersection": "/v3/dataforseo_labs/google/domain_intersection/live",
+    "dataforseo_labs_google_domain_rank_overview": "/v3/dataforseo_labs/google/domain_rank_overview/live",
+    "dataforseo_labs_google_historical_keyword_data": "/v3/dataforseo_labs/google/historical_keyword_data/live",
+    "dataforseo_labs_google_historical_rank_overview": "/v3/dataforseo_labs/google/historical_rank_overview/live",
+    "dataforseo_labs_google_historical_serp": "/v3/dataforseo_labs/google/historical_serps/live",
+    "dataforseo_labs_google_keyword_ideas": "/v3/dataforseo_labs/google/keyword_ideas/live",
+    "dataforseo_labs_google_keyword_overview": "/v3/dataforseo_labs/google/keyword_overview/live",
+    "dataforseo_labs_google_keywords_for_site": "/v3/dataforseo_labs/google/keywords_for_site/live",
+    "dataforseo_labs_google_keyword_suggestions": "/v3/dataforseo_labs/google/keyword_suggestions/live",
+    "dataforseo_labs_google_page_intersection": "/v3/dataforseo_labs/google/page_intersection/live",
+    "dataforseo_labs_google_ranked_keywords": "/v3/dataforseo_labs/google/ranked_keywords/live",
+    "dataforseo_labs_google_related_keywords": "/v3/dataforseo_labs/google/related_keywords/live",
+    "dataforseo_labs_google_relevant_pages": "/v3/dataforseo_labs/google/relevant_pages/live",
+    "dataforseo_labs_google_serp_competitors": "/v3/dataforseo_labs/google/serp_competitors/live",
+    "dataforseo_labs_google_subdomains": "/v3/dataforseo_labs/google/subdomains/live",
+    "dataforseo_labs_google_top_searches": "/v3/dataforseo_labs/google/top_searches/live",
+    "dataforseo_labs_search_intent": "/v3/dataforseo_labs/google/search_intent/live",
+    "on_page_instant_pages": "/v3/on_page/instant_pages",
+    "on_page_content_parsing": "/v3/on_page/content_parsing/live",
+    "on_page_lighthouse": "/v3/on_page/lighthouse/live/json",
+    "backlinks_available_filters": "/v3/backlinks/available_filters",
+    "backlinks_summary": "/v3/backlinks/summary/live",
+    "backlinks_backlinks": "/v3/backlinks/backlinks/live",
+    "backlinks_anchors": "/v3/backlinks/anchors/live",
+    "backlinks_referring_domains": "/v3/backlinks/referring_domains/live",
+    "backlinks_referring_networks": "/v3/backlinks/referring_networks/live",
+    "backlinks_bulk_backlinks": "/v3/backlinks/bulk_backlinks/live",
+    "backlinks_bulk_new_lost_backlinks": "/v3/backlinks/bulk_new_lost_backlinks/live",
+    "backlinks_bulk_new_lost_referring_domains": "/v3/backlinks/bulk_new_lost_referring_domains/live",
+    "backlinks_bulk_pages_summary": "/v3/backlinks/bulk_pages_summary/live",
+    "backlinks_bulk_ranks": "/v3/backlinks/bulk_ranks/live",
+    "backlinks_bulk_referring_domains": "/v3/backlinks/bulk_referring_domains/live",
+    "backlinks_bulk_spam_score": "/v3/backlinks/bulk_spam_score/live",
+    "backlinks_competitors": "/v3/backlinks/competitors/live",
+    "backlinks_domain_intersection": "/v3/backlinks/domain_intersection/live",
+    "backlinks_domain_pages": "/v3/backlinks/domain_pages/live",
+    "backlinks_domain_pages_summary": "/v3/backlinks/domain_pages_summary/live",
+    "backlinks_page_intersection": "/v3/backlinks/page_intersection/live",
+    "backlinks_timeseries_new_lost_summary": "/v3/backlinks/timeseries_new_lost_summary/live",
+    "backlinks_timeseries_summary": "/v3/backlinks/timeseries_summary/live",
+    "domain_analytics_technologies_available_filters": "/v3/domain_analytics/technologies/available_filters",
+    "domain_analytics_technologies_domain_technologies": "/v3/domain_analytics/technologies/domain_technologies/live",
+    "domain_analytics_whois_available_filters": "/v3/domain_analytics/whois/available_filters",
+    "domain_analytics_whois_overview": "/v3/domain_analytics/whois/overview/live",
+    "content_analysis_search": "/v3/content_analysis/search/live",
+    "content_analysis_summary": "/v3/content_analysis/summary/live",
+    "content_analysis_phrase_trends": "/v3/content_analysis/phrase_trends/live",
+    "business_data_business_listings_filters": "/v3/business_data/business_listings/available_filters",
+    "business_data_business_listings_search": "/v3/business_data/business_listings/search/live",
+    "ai_optimization_chat_gpt_scraper": "/v3/ai_optimization/chat_gpt/llm_scraper/live/advanced",
+    "ai_optimization_chat_gpt_scraper_locations": "/v3/ai_optimization/chat_gpt/llm_scraper/locations",
+    "ai_optimization_keyword_data_search_volume": "/v3/ai_optimization/ai_keyword_data/keywords_search_volume/live",
+    "ai_opt_kw_data_loc_and_lang": "/v3/ai_optimization/ai_keyword_data/locations_and_languages",
+    "ai_optimization_llm_mentions_filters": "/v3/ai_optimization/llm_mentions/available_filters",
+    "ai_opt_llm_ment_loc_and_lang": "/v3/ai_optimization/llm_mentions/locations_and_languages",
+    "ai_opt_llm_ment_search": "/v3/ai_optimization/llm_mentions/search/live",
+    "ai_opt_llm_ment_top_domains": "/v3/ai_optimization/llm_mentions/top_domains/live",
+    "ai_opt_llm_ment_top_pages": "/v3/ai_optimization/llm_mentions/top_pages/live",
+    "ai_opt_llm_ment_agg_metrics": "/v3/ai_optimization/llm_mentions/aggregated_metrics/live",
+    "ai_opt_llm_ment_cross_agg_metrics": "/v3/ai_optimization/llm_mentions/cross_aggregated_metrics/live",
+    "ai_optimization_llm_models": "/v3/ai_optimization/chat_gpt/llm_responses/models",
+    "ai_optimization_llm_response": "/v3/ai_optimization/chat_gpt/llm_responses/live",
+    "merchant_google_products_search": "/v3/merchant/google/products/task_post",
+    "merchant_google_sellers_search": "/v3/merchant/google/sellers/task_post",
+    "merchant_amazon_products_search": "/v3/merchant/amazon/products/task_post",
+}
+
+# Items assumed per call for per-item endpoints when the caller does not pass
+# --items. 100 is the default `limit` of the Labs, Backlinks and Content
+# Analysis endpoints; pass the real limit for larger requests, or on bulk
+# endpoints the number of keywords or targets submitted (one row each).
+DEFAULT_ITEMS = 100
+
+# Conservative per-call estimate for endpoints missing from COST_TABLE
+UNKNOWN_ENDPOINT_ESTIMATE_USD = 0.05
+
+# Endpoints whose COST_TABLE price is a guess, not a published figure: LLM
+# Responses bills the LLM provider's own charge on top of DataForSEO's fee, and
+# that charge is not on the pricing page. They always need confirmation, in
+# every mode and even when a saved config's warn_endpoints list predates them.
+UNVERIFIED_PRICE_ENDPOINTS = frozenset({
+    "/v3/ai_optimization/chat_gpt/llm_responses/live",
+    "/v3/ai_optimization/claude/llm_responses/live",
+    "/v3/ai_optimization/gemini/llm_responses/live",
+    "/v3/ai_optimization/perplexity/llm_responses/live",
+})
+
+# Endpoints that always require confirmation regardless of mode
+WARN_ENDPOINTS = {
+    "/v3/backlinks/backlinks/live",
+    "/v3/backlinks/domain_intersection/live",
+    "/v3/ai_optimization/chat_gpt/llm_scraper/live/advanced",
+    "/v3/ai_optimization/llm_mentions/search/live",
+    "/v3/merchant/amazon/products/task_post",
+    *UNVERIFIED_PRICE_ENDPOINTS,
+}
+
+
+def canonical_endpoint(name):
+    """Map a v2 tool name or any spelling of a v3 path to the COST_TABLE key.
+
+    Accepts "serp_organic_live_advanced", "/v3/serp/...", "v3/serp/...",
+    "serp/google/...", a trailing slash, and the ".ai" suffix that the 3.x MCP
+    server appends in its default mode. Unknown names are returned unchanged.
+    """
+    name = (name or "").strip()
+    if name in V2_ALIASES:
+        return V2_ALIASES[name]
+    path = name.rstrip("/")
+    if path.endswith(".ai"):
+        path = path[:-3]
+    path = "/" + path.lstrip("/")
+    if not path.startswith("/v3/"):
+        path = "/v3" + path
+    return path if path in COST_TABLE else name
+
+
+def _effective_price(endpoint, as_of=None, resolve_poisoned_results=None):
+    """Apply the UTC schedule without changing the base rates between calls."""
+    day = as_of or datetime.now(timezone.utc).date()
+    price = COST_TABLE[endpoint]
+    if endpoint == "/v3/ai_optimization/ai_keyword_data/keywords_search_volume/live":
+        if day >= date(2027, 1, 13):
+            return {"task": 0.02, "item": 0.0002}
+    if (endpoint.startswith("/v3/serp/google/organic/") and day >= date(2026, 12, 21)
+            and resolve_poisoned_results is not False):
+        return {**price, "extra_blocks": 1}
+    return price
+
+
+def call_cost(endpoint, items=None, *, as_of=None, resolve_poisoned_results=None):
+    """Return (cost of one call, items assumed) for a COST_TABLE key."""
+    price = _effective_price(endpoint, as_of, resolve_poisoned_results)
+    return _cost_for_items(price, items)
+
+
+def _cost_for_items(price, items):
+    block = price.get("block")
+    if block:
+        n = items if items else block
+        pages = -(-n // block) + price.get("extra_blocks", 0)
+        return price["task"] * pages, n
+    if price.get("item"):
+        n = DEFAULT_ITEMS if items is None else items
+        return price["task"] + price["item"] * n, n
+    return price["task"], items
+
+
+def estimate_cost(name, count=1, items=None, *, as_of=None, resolve_poisoned_results=None):
+    """Return (canonical endpoint, estimated USD for `count` calls).
+
+    The cost is None when the endpoint is not in COST_TABLE. Used by
+    hooks/pretool-guard.py, which passes the MCP tool name it saw.
+    """
+    endpoint = canonical_endpoint(name)
+    if endpoint not in COST_TABLE:
+        return endpoint, None
+    unit_cost, _ = call_cost(endpoint, items, as_of=as_of,
+                             resolve_poisoned_results=resolve_poisoned_results)
+    return endpoint, unit_cost * count
+
+
+DEFAULT_CONFIG = {
+    "mode": "threshold",
+    "threshold": 0.50,
+    "daily_limit": 10.00,
+    "warn_endpoints": list(WARN_ENDPOINTS),
+}
+
+
+def _reject_nonfinite_json_constant(token):
+    raise ValueError(f"Non-finite JSON constant not allowed: {token}")
+
+
+def _validate_nonnegative_finite(value, label):
+    if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value) or value < 0:
+        raise LedgerError(f"Invalid {label}: {value!r} (must be a finite non-negative number).")
+    return float(value)
+
+
+def _validate_positive_count(count):
+    if isinstance(count, bool) or not isinstance(count, int) or count < 1:
+        raise LedgerError(f"Invalid count: {count!r} (must be an integer >= 1).")
+    return count
+
+
+def _load_config():
+    """Load or create configuration, failing closed via LedgerError on corruption."""
+    if CONFIG_FILE.exists():
+        try:
+            with open(CONFIG_FILE, encoding="utf-8") as f:
+                cfg = json.load(f, parse_constant=_reject_nonfinite_json_constant)
+        except (OSError, ValueError) as exc:
+            raise LedgerError(f"Config file {CONFIG_FILE} is not valid JSON ({exc}).") from exc
+        if not isinstance(cfg, dict):
+            raise LedgerError(f"Config file {CONFIG_FILE} must be a JSON object.")
+        merged = dict(DEFAULT_CONFIG)
+        merged.update(cfg)
+        _validate_nonnegative_finite(merged.get("threshold"), "threshold")
+        _validate_nonnegative_finite(merged.get("daily_limit"), "daily_limit")
+        if merged.get("mode") not in ("always", "threshold", "none"):
+            raise LedgerError(f"Config file {CONFIG_FILE} has invalid mode {merged.get('mode')!r}.")
+        warn_eps = merged.get("warn_endpoints")
+        if not isinstance(warn_eps, list) or not all(isinstance(x, str) for x in warn_eps):
+            raise LedgerError(f"Config file {CONFIG_FILE} has invalid warn_endpoints.")
+        return merged
+    return dict(DEFAULT_CONFIG)
+
+
+def _save_config(cfg):
+    """Save configuration atomically under the ledger lock."""
+    CONFIG_DIR.mkdir(parents=True, exist_ok=True)
+    try:
+        with open(LOCK_FILE, "a+", encoding="utf-8") as lock_handle:
+            _lock(lock_handle, exclusive=True)
+            try:
+                fd, tmp_path = tempfile.mkstemp(
+                    dir=str(CONFIG_DIR), prefix=".dataforseo-config.", suffix=".tmp"
+                )
+                try:
+                    if os.name != "nt":
+                        os.fchmod(fd, 0o600)
+                    with os.fdopen(fd, "w", encoding="utf-8") as f:
+                        json.dump(cfg, f, indent=2, allow_nan=False)
+                        f.flush()
+                        os.fsync(f.fileno())
+                    os.replace(tmp_path, CONFIG_FILE)
+                except Exception:
+                    if os.path.exists(tmp_path):
+                        os.unlink(tmp_path)
+                    raise
+            finally:
+                _unlock(lock_handle)
+    except OSError as exc:
+        raise LedgerError(f"Could not write config file {CONFIG_FILE}: {exc}") from exc
+
+
+class LedgerError(RuntimeError):
+    """The ledger could not be read or written safely."""
+
+
+def _lock(handle, exclusive):
+    """Take an advisory lock on an open handle, blocking until acquired.
+
+    Never degrades to running unlocked: a spend ledger that silently drops
+    entries is worse than one that refuses to run.
+    """
+    if fcntl is not None:
+        try:
+            fcntl.flock(handle, fcntl.LOCK_EX if exclusive else fcntl.LOCK_SH)
+        except OSError as exc:
+            raise LedgerError(f"Could not acquire lock on {LOCK_FILE}: {exc}") from exc
+    elif msvcrt is not None:
+        # msvcrt has no shared mode, so readers take an exclusive lock too.
+        # LK_LOCK retries 10 times at 1s intervals, then raises OSError.
+        try:
+            handle.seek(0)
+            msvcrt.locking(handle.fileno(), msvcrt.LK_LOCK, 1)
+        except OSError as exc:
+            raise LedgerError(f"Could not acquire lock on {LOCK_FILE}: {exc}") from exc
+    else:
+        raise LedgerError(
+            "No file-locking primitive available (neither fcntl nor msvcrt). "
+            "Refusing to touch the spend ledger unlocked."
+        )
+
+
+def _unlock(handle):
+    if fcntl is not None:
+        fcntl.flock(handle, fcntl.LOCK_UN)
+    elif msvcrt is not None:
+        handle.seek(0)
+        msvcrt.locking(handle.fileno(), msvcrt.LK_UNLCK, 1)
+
+
+def _read_ledger():
+    """Read and validate the ledger. Caller must hold the lock."""
+    if not LEDGER_FILE.exists():
+        return {"entries": []}
+    try:
+        with open(LEDGER_FILE, encoding="utf-8") as f:
+            ledger = json.load(f, parse_constant=_reject_nonfinite_json_constant)
+    except (json.JSONDecodeError, ValueError) as exc:
+        raise LedgerError(
+            f"Spend ledger {LEDGER_FILE} is not valid JSON ({exc}). Refusing to "
+            "continue from a zero balance, which would under-report spend. "
+            "Inspect the file, then repair or remove it."
+        ) from exc
+    if not isinstance(ledger, dict) or not isinstance(ledger.get("entries"), list):
+        raise LedgerError(
+            f"Spend ledger {LEDGER_FILE} has an unexpected shape (no 'entries' "
+            "list). Inspect the file, then repair or remove it."
+        )
+    for idx, entry in enumerate(ledger["entries"]):
+        if not isinstance(entry, dict):
+            raise LedgerError(
+                f"Spend ledger {LEDGER_FILE} entry #{idx} is not a JSON object."
+            )
+        ts = entry.get("timestamp")
+        if not isinstance(ts, str) or not ts.strip():
+            raise LedgerError(
+                f"Spend ledger {LEDGER_FILE} entry #{idx} is missing a valid 'timestamp'."
+            )
+        _validate_nonnegative_finite(entry.get("cost"), f"ledger entry #{idx} cost")
+    return ledger
+
+
+def _write_ledger(ledger):
+    """Write the ledger atomically. Caller must hold the exclusive lock.
+
+    tempfile + os.replace so a crash mid-write can never leave a truncated,
+    unparseable ledger behind (same idiom as scripts/google_auth.py).
+    """
+    fd, tmp_path = tempfile.mkstemp(
+        dir=str(CONFIG_DIR), prefix=".dataforseo-ledger.", suffix=".tmp"
+    )
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            json.dump(ledger, f, indent=2, allow_nan=False)
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(tmp_path, LEDGER_FILE)
+    except Exception:
+        if os.path.exists(tmp_path):
+            os.unlink(tmp_path)
+        raise
+
+
+@contextmanager
+def _locked_ledger(write=False):
+    """Yield the ledger under ONE lock held across the whole read-modify-write.
+
+    Taking the lock to read, dropping it, then re-taking it to write loses
+    entries: two concurrent writers both read the same ledger and the second
+    overwrites the first. The lock has to span both halves.
+
+    The lock lives in a separate .lock file on purpose. The atomic write
+    replaces the ledger's inode, so a lock held on the ledger itself would not
+    protect the replacement.
+    """
+    CONFIG_DIR.mkdir(parents=True, exist_ok=True)
+    with open(LOCK_FILE, "a+", encoding="utf-8") as lock_handle:
+        _lock(lock_handle, exclusive=write)
+        try:
+            ledger = _read_ledger()
+            yield ledger
+            if write:
+                _write_ledger(ledger)
+        finally:
+            _unlock(lock_handle)
+
+
+def _ledger_snapshot():
+    """Read the ledger under a shared lock. For read-only commands."""
+    with _locked_ledger() as ledger:
+        return ledger
+
+
+def _today_str():
+    return datetime.now().strftime("%Y-%m-%d")
+
+
+def _today_spend(ledger):
+    """Calculate today's total spend."""
+    today = _today_str()
+    return sum(
+        e["cost"] for e in ledger["entries"]
+        if e["timestamp"].startswith(today)
+    )
+
+
+def cmd_estimate(args):
+    """Estimate cost for an API call."""
+    endpoint = canonical_endpoint(args.endpoint)
+    count = _validate_positive_count(1 if args.count is None else args.count)
+
+    if endpoint not in COST_TABLE:
+        # Try fuzzy match over paths and v2 names
+        matches = [k for k in [*COST_TABLE, *V2_ALIASES] if endpoint and endpoint in k]
+        if matches:
+            result = {
+                "status": "unknown_endpoint",
+                "endpoint": endpoint,
+                "suggestions": matches,
+                "message": f"Unknown endpoint '{endpoint}'. Did you mean: {', '.join(matches)}?"
+            }
+        else:
+            result = {
+                "status": "unknown_endpoint",
+                "endpoint": endpoint,
+                "message": f"Unknown endpoint '{endpoint}'. Cost not in database."
+            }
+        json.dump(result, sys.stdout, indent=2)
+        return
+
+    price = _effective_price(endpoint)
+    unit_cost, items = _cost_for_items(price, getattr(args, "items", None))
+    total = unit_cost * count
+    result = {
+        "status": "estimated",
+        "endpoint": endpoint,
+        "price": price,
+        "items_per_call": items,
+        "unit_cost_usd": round(unit_cost, 6),
+        "count": count,
+        "total_cost_usd": round(total, 4),
+    }
+    json.dump(result, sys.stdout, indent=2)
+
+
+def _credentials_in_env():
+    return bool(os.environ.get("DATAFORSEO_USERNAME") and os.environ.get("DATAFORSEO_PASSWORD"))
+
+
+def cmd_check(args):
+    """Check if an API call should proceed (cost + approval logic)."""
+    cfg = _load_config()
+    ledger = _ledger_snapshot()
+    endpoint = canonical_endpoint(args.endpoint)
+    count = _validate_positive_count(1 if args.count is None else args.count)
+    today_total = _today_spend(ledger)
+    daily_limit = cfg.get("daily_limit", 10.00)
+    if endpoint not in COST_TABLE:
+        estimated_cost = UNKNOWN_ENDPOINT_ESTIMATE_USD * count
+        if today_total >= daily_limit or today_total + estimated_cost > daily_limit:
+            result = {
+                "status": "blocked",
+                "reason": "daily_limit_exceeded",
+                "endpoint": endpoint,
+                "today_spend_usd": round(today_total, 4),
+                "this_call_usd": round(estimated_cost, 4),
+                "daily_limit_usd": daily_limit,
+                "credentials_in_env": _credentials_in_env(),
+                "message": (
+                    f"Daily limit ${daily_limit:.2f} would be exceeded for unknown endpoint '{endpoint}'. "
+                    f"Today's spend: ${today_total:.2f}, estimated call: ${estimated_cost:.2f}."
+                ),
+            }
+            json.dump(result, sys.stdout, indent=2)
+            return
+        result = {
+            "status": "needs_approval",
+            "endpoint": endpoint,
+            "approval_reason": "unknown_endpoint",
+            "message": f"Unknown endpoint '{endpoint}': cost not in database. Requires explicit approval.",
+            "estimated_cost_usd": round(estimated_cost, 4),
+            "today_spend_usd": round(today_total, 4),
+            "daily_remaining_usd": round(daily_limit - today_total, 4),
+            "credentials_in_env": _credentials_in_env(),
+        }
+        json.dump(result, sys.stdout, indent=2)
+        return
+    unit_cost, items = call_cost(endpoint, getattr(args, "items", None))
+    total = unit_cost * count
+    mode = cfg.get("mode", "threshold")
+    threshold = cfg.get("threshold", 0.50)
+
+    # Check daily limit
+    if today_total + total > daily_limit:
+        result = {
+            "status": "blocked",
+            "reason": "daily_limit_exceeded",
+            "today_spend_usd": round(today_total, 4),
+            "this_call_usd": round(total, 4),
+            "daily_limit_usd": daily_limit,
+            "credentials_in_env": _credentials_in_env(),
+            "message": f"Daily limit ${daily_limit:.2f} would be exceeded. Today's spend: ${today_total:.2f}, this call: ${total:.2f}."
+        }
+        json.dump(result, sys.stdout, indent=2)
+        return
+
+    # Check approval mode
+    needs_approval = False
+    approval_reason = None
+
+    # Saved configs may still list v2 names; compare canonical forms.
+    warn = {canonical_endpoint(e) for e in cfg.get("warn_endpoints", WARN_ENDPOINTS)}
+    if endpoint in UNVERIFIED_PRICE_ENDPOINTS:
+        needs_approval = True
+        approval_reason = "unverified_price"
+    elif endpoint in warn:
+        needs_approval = True
+        approval_reason = "warn_endpoint"
+    elif mode == "always":
+        needs_approval = True
+        approval_reason = "mode_always"
+    elif mode == "threshold" and total >= threshold:
+        needs_approval = True
+        approval_reason = "above_threshold"
+    # mode == "none" -> never needs approval
+
+    result = {
+        "status": "needs_approval" if needs_approval else "approved",
+        "endpoint": endpoint,
+        "items_per_call": items,
+        "unit_cost_usd": round(unit_cost, 6),
+        "count": count,
+        "total_cost_usd": round(total, 4),
+        "today_spend_usd": round(today_total, 4),
+        "daily_remaining_usd": round(daily_limit - today_total, 4),
+        # Budget approval says nothing about whether the call can run. Scripts
+        # read these env vars; the MCP server keeps its own copy in its config,
+        # which this script cannot see, so False means "not found here", not
+        # "the call will fail".
+        "credentials_in_env": _credentials_in_env(),
+    }
+    if needs_approval:
+        result["approval_reason"] = approval_reason
+        result["message"] = (
+            f"This call costs ~${total:.2f}. "
+            f"Today's spend: ${today_total:.2f}/${daily_limit:.2f}. "
+            f"Reason: {approval_reason}. Proceed?"
+        )
+    json.dump(result, sys.stdout, indent=2)
+
+
+def cmd_log(args):
+    """Log a completed API call cost."""
+    cost = _validate_nonnegative_finite(args.cost, "cost")
+    entry = {
+        "timestamp": datetime.now().isoformat(),
+        # v2 names and path spellings are stored as the v3 path, so `today`
+        # groups the same endpoint under one key.
+        "endpoint": canonical_endpoint(args.endpoint),
+        "cost": cost,
+    }
+    if args.note:
+        entry["note"] = args.note
+    # Read and write inside one lock, so a concurrent log cannot overwrite this
+    # entry with a ledger it read before this one was appended.
+    with _locked_ledger(write=True) as ledger:
+        ledger["entries"].append(entry)
+
+    result = {
+        "status": "logged",
+        "entry": entry,
+        "today_total_usd": round(_today_spend(ledger), 4),
+    }
+    json.dump(result, sys.stdout, indent=2, allow_nan=False)
+
+
+def cmd_summary(args):
+    """Show spending summary for recent days."""
+    ledger = _ledger_snapshot()
+    days = args.days or 7
+    cutoff = (datetime.now() - timedelta(days=days)).isoformat()
+
+    recent = [e for e in ledger["entries"] if e["timestamp"] >= cutoff]
+
+    # Group by day
+    by_day = {}
+    for e in recent:
+        day = e["timestamp"][:10]
+        by_day.setdefault(day, []).append(e)
+
+    daily_totals = {}
+    for day, entries in sorted(by_day.items()):
+        daily_totals[day] = {
+            "total_usd": round(sum(e["cost"] for e in entries), 4),
+            "calls": len(entries),
+        }
+
+    result = {
+        "status": "summary",
+        "period_days": days,
+        "daily_totals": daily_totals,
+        "grand_total_usd": round(sum(e["cost"] for e in recent), 4),
+        "total_calls": len(recent),
+    }
+    json.dump(result, sys.stdout, indent=2)
+
+
+def cmd_today(args):
+    """Show today's spending."""
+    ledger = _ledger_snapshot()
+    cfg = _load_config()
+    today = _today_str()
+    today_entries = [e for e in ledger["entries"] if e["timestamp"].startswith(today)]
+
+    # Group by endpoint
+    by_endpoint = {}
+    for e in today_entries:
+        ep = e["endpoint"]
+        by_endpoint.setdefault(ep, {"cost": 0, "calls": 0})
+        by_endpoint[ep]["cost"] += e["cost"]
+        by_endpoint[ep]["calls"] += 1
+
+    total = sum(e["cost"] for e in today_entries)
+    daily_limit = cfg.get("daily_limit", 10.00)
+
+    result = {
+        "status": "today",
+        "date": today,
+        "total_usd": round(total, 4),
+        "daily_limit_usd": daily_limit,
+        "remaining_usd": round(daily_limit - total, 4),
+        "calls": len(today_entries),
+        "by_endpoint": {k: {"cost_usd": round(v["cost"], 4), "calls": v["calls"]} for k, v in by_endpoint.items()},
+    }
+    json.dump(result, sys.stdout, indent=2)
+
+
+def cmd_config(args):
+    """View or update configuration."""
+    cfg = _load_config()
+
+    changed = False
+    if args.mode:
+        if args.mode not in ("always", "threshold", "none"):
+            print(json.dumps({"status": "error", "message": "Mode must be: always, threshold, or none"}))
+            sys.exit(1)
+        cfg["mode"] = args.mode
+        changed = True
+    if args.threshold is not None:
+        cfg["threshold"] = _validate_nonnegative_finite(args.threshold, "threshold")
+        changed = True
+    if args.daily_limit is not None:
+        cfg["daily_limit"] = _validate_nonnegative_finite(args.daily_limit, "daily_limit")
+        changed = True
+
+    if changed:
+        _save_config(cfg)
+
+    result = {
+        "status": "updated" if changed else "current",
+        "config": cfg,
+    }
+    json.dump(result, sys.stdout, indent=2)
+
+
+def cmd_reset(args):
+    """Reset today's ledger entries (requires --confirm)."""
+    if not args.confirm:
+        result = {
+            "status": "blocked",
+            "message": "Reset requires --confirm flag. This clears today's cost entries.",
+        }
+        json.dump(result, sys.stdout, indent=2)
+        return
+
+    today = _today_str()
+    # One lock across the whole read-modify-write, so a concurrent log is either
+    # cleared by this reset or survives it, never silently discarded.
+    with _locked_ledger(write=True) as ledger:
+        today_entries = [e for e in ledger["entries"] if e["timestamp"].startswith(today)]
+        removed_total = sum(e["cost"] for e in today_entries)
+        removed_count = len(today_entries)
+
+        ledger["entries"] = [e for e in ledger["entries"] if not e["timestamp"].startswith(today)]
+
+        # Immutable audit entry for the reset itself
+        ledger["entries"].append({
+            "timestamp": datetime.now().isoformat(),
+            "endpoint": "_audit_reset",
+            "cost": 0,
+            "note": f"Reset cleared {removed_count} entries totaling ${removed_total:.4f}",
+        })
+
+    result = {
+        "status": "reset",
+        "date": today,
+        "entries_removed": removed_count,
+        "amount_cleared_usd": round(removed_total, 4),
+    }
+    json.dump(result, sys.stdout, indent=2)
+
+
+def _non_negative_int(value):
+    n = int(value)
+    if n < 0:
+        raise argparse.ArgumentTypeError("must be 0 or greater")
+    return n
+
+
+def main():
+    parser = argparse.ArgumentParser(
+        description="DataForSEO API cost estimation and budget tracking"
+    )
+    sub = parser.add_subparsers(dest="command", required=True)
+
+    # estimate
+    p_est = sub.add_parser("estimate", help="Estimate cost for an API call")
+    endpoint_help = "v3 path (/v3/serp/google/organic/live/advanced) or 2.8.10 tool name"
+    items_help = (
+        "Items/results per call: the request's limit or depth. "
+        f"Default: one block for SERP-style endpoints, {DEFAULT_ITEMS} for per-item endpoints"
+    )
+    p_est.add_argument("endpoint", help=endpoint_help)
+    p_est.add_argument("--count", type=int, default=1, help="Number of calls")
+    p_est.add_argument("--items", type=_non_negative_int, help=items_help)
+
+    # check
+    p_chk = sub.add_parser("check", help="Check if call should proceed")
+    p_chk.add_argument("endpoint", help=endpoint_help)
+    p_chk.add_argument("--count", type=int, default=1, help="Number of calls")
+    p_chk.add_argument("--items", type=_non_negative_int, help=items_help)
+
+    # log
+    p_log = sub.add_parser("log", help="Log a completed API call cost")
+    p_log.add_argument("endpoint", help=endpoint_help)
+    p_log.add_argument("cost", type=float, help="Actual cost in USD")
+    p_log.add_argument("--note", help="Optional note")
+
+    # summary
+    p_sum = sub.add_parser("summary", help="Show spending summary")
+    p_sum.add_argument("--days", type=int, default=7, help="Number of days")
+
+    # today
+    sub.add_parser("today", help="Show today's spending")
+
+    # config
+    p_cfg = sub.add_parser("config", help="View or update configuration")
+    p_cfg.add_argument("--mode", choices=["always", "threshold", "none"])
+    p_cfg.add_argument("--threshold", type=float)
+    p_cfg.add_argument("--daily-limit", type=float, dest="daily_limit")
+
+    # reset
+    p_reset = sub.add_parser("reset", help="Reset today's ledger entries")
+    p_reset.add_argument("--confirm", action="store_true", help="Confirm reset (required)")
+
+    args = parser.parse_args()
+    dispatch = {
+        "estimate": cmd_estimate,
+        "check": cmd_check,
+        "log": cmd_log,
+        "summary": cmd_summary,
+        "today": cmd_today,
+        "config": cmd_config,
+        "reset": cmd_reset,
+    }
+    try:
+        dispatch[args.command](args)
+    except (LedgerError, OSError) as exc:
+        # Fail closed and loudly. Callers parse stdout as JSON, so keep the
+        # contract even on the error path.
+        json.dump({"status": "error", "message": str(exc)}, sys.stdout, indent=2)
+        sys.exit(1)
+
+
+if __name__ == "__main__":
+    main()
