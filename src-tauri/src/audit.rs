@@ -2323,6 +2323,8 @@ pub async fn run_audit_scoped(
     .await;
     match result {
         Ok((mut coverage, mut summary, mut warnings)) => {
+            // Сохраняем охват до генерации PDF, иначе промежуточный отчёт его не увидит.
+            store.finish_audit(audit_id, "complete", Some(&coverage), Some(&summary), None)?;
             // Автоматический PDF-отчёт.
             let workarea_clone = workarea.clone();
             let store_clone = store.clone();

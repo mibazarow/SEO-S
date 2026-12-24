@@ -25,16 +25,16 @@
 кому исправить, и готовит аккуратный PDF-отчёт.
 
 [![Сайт](https://img.shields.io/badge/сайт-bazarow.ru-informational?style=flat-square&logo=safari&logoColor=white)](https://bazarow.ru/)
-[![Версия](https://img.shields.io/badge/версия-1.3.0-blue?style=flat-square)](#)
+[![Версия](https://img.shields.io/badge/версия-1.4.0-blue?style=flat-square)](#)
 
-Версия: **1.3.0** · Платформы: macOS и Windows · Интерфейс: русский · Сайт автора: [bazarow.ru](https://bazarow.ru/)
+Версия: **1.4.0** · Платформы: macOS и Windows · Интерфейс: русский · Сайт автора: [bazarow.ru](https://bazarow.ru/)
 
 ## Скачать
 
 Готовые сборки — в разделе [Releases](https://github.com/mibazarow/SEO-S/releases/latest):
 
-- **macOS (Apple Silicon):** [SEO-S_1.3.0_aarch64.dmg](https://github.com/mibazarow/SEO-S/releases/download/v1.3.0/SEO-S_1.3.0_aarch64.dmg)
-- **Windows 10/11 (x64):** [SEO-S_1.3.0_x64-setup.exe](https://github.com/mibazarow/SEO-S/releases/download/v1.3.0/SEO-S_1.3.0_x64-setup.exe)
+- **macOS (Apple Silicon):** [SEO-S_1.4.0_aarch64.dmg](https://github.com/mibazarow/SEO-S/releases/download/v1.4.0/SEO-S_1.4.0_aarch64.dmg)
+- **Windows 10/11 (x64):** [SEO-S_1.4.0_x64-setup.exe](https://github.com/mibazarow/SEO-S/releases/download/v1.4.0/SEO-S_1.4.0_x64-setup.exe)
 
 ![Диалог с агентом после завершения аудита](docs/screenshots/01-chat.png)
 
@@ -168,9 +168,9 @@ SEO-специалиста и владельца сайта: агент сам �
   влияет, где посмотреть и что сделать.
 - **Честный подход к фактам.** Спорное помечается как гипотеза, а каждая
   находка опирается на проверку.
-- **Красивый и компактный отчёт.** Спокойная вёрстка для печати и чтения:
-  приоритеты, ответственные, кликабельные ссылки и никакой стены лишнего
-  текста.
+- **Красивый и компактный отчёт.** Современная первая страница с KPI,
+  главным выводом и планом действий, наглядные бары, аккуратные карточки
+  находок, колонтитулы и нумерация страниц, кликабельные ссылки.
 - **Работает локально.** Без телеметрии, без обязательных облачных
   подписок и с возможностью подключить как облачную, так и локальную модель.
 

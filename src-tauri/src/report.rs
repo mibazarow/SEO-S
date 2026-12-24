@@ -221,7 +221,7 @@ fn render_finding_card(html: &mut String, item: &Finding, badge_class: &str) {
         .map(status_label)
         .filter(|label| !label.is_empty());
     let status_badge = run_status
-        .map(|label| format!(r#"<span class="status">{}</span>"#, escape_html(label)))
+        .map(|label| format!(r#"<span class="status-pill">{}</span>"#, escape_html(label)))
         .unwrap_or_default();
     let roles: Vec<String> = item
         .assignees
@@ -240,7 +240,7 @@ fn render_finding_card(html: &mut String, item: &Finding, badge_class: &str) {
         escape_html(priority_label(&item.priority))
     ));
     html.push_str(&format!(
-        r#"<p class="finding-roles">Кому: {}</p>"#,
+        r#"<p class="finding-roles"><span>Кому</span> {}</p>"#,
         escape_html(&roles_text)
     ));
     let structured = structured_examples(item);
@@ -299,6 +299,20 @@ fn render_finding_card(html: &mut String, item: &Finding, badge_class: &str) {
     html.push_str("</article>");
 }
 
+fn bar_row(label: &str, value: usize, total: usize, class_name: &str) -> String {
+    let percent = if total > 0 {
+        ((value as f64 / total as f64) * 100.0).round() as usize
+    } else {
+        0
+    };
+    let width = if value > 0 { percent.clamp(3, 100) } else { 0 };
+    format!(
+        r#"<div class="bar-row"><div class="bar-label"><span>{}</span><b>{}</b></div><div class="bar-track"><div class="bar-fill {class_name}" style="width:{width}%"></div></div></div>"#,
+        escape_html(label),
+        value
+    )
+}
+
 pub fn render_report_html(
     session: &Session,
     audit: &AuditRow,
@@ -307,18 +321,17 @@ pub fn render_report_html(
     is_final: bool,
 ) -> String {
     let html_escape = escape_html;
-    let blocker = findings
+    let active: Vec<&Finding> = findings
         .iter()
-        .filter(|f| finding_is_active(f) && f.priority == "blocker")
-        .count();
-    let important = findings
+        .filter(|finding| finding_is_active(finding))
+        .collect();
+    let blocker = active.iter().filter(|f| f.priority == "blocker").count();
+    let important = active.iter().filter(|f| f.priority == "important").count();
+    let nice = active
         .iter()
-        .filter(|f| finding_is_active(f) && f.priority == "important")
+        .filter(|f| f.priority == "nice_to_have")
         .count();
-    let nice = findings
-        .iter()
-        .filter(|f| finding_is_active(f) && f.priority == "nice_to_have")
-        .count();
+    let total = blocker + important + nice;
     let reaudit = coverage
         .get("audit_run_number")
         .and_then(Value::as_u64)
@@ -330,6 +343,37 @@ pub fn render_report_html(
         .take(19)
         .collect::<String>()
         .replace('T', " ");
+    let report_label = if is_final {
+        "итоговый"
+    } else {
+        "промежуточный"
+    };
+    let audit_type = if reaudit {
+        "повторный"
+    } else {
+        "первичный"
+    };
+    let checked_deep = coverage
+        .get("checked_deep")
+        .and_then(Value::as_u64)
+        .unwrap_or(0);
+    let found_urls = coverage
+        .get("found_urls")
+        .and_then(Value::as_u64)
+        .unwrap_or(0);
+    let templates_count = coverage
+        .get("templates_count")
+        .and_then(Value::as_u64)
+        .unwrap_or(0);
+    let sitemap_urls = coverage
+        .get("sitemap_urls")
+        .and_then(Value::as_u64)
+        .unwrap_or(0);
+    let lh = coverage
+        .get("homepage_lighthouse")
+        .filter(|value| value.is_object());
+    let lh_performance = lh.and_then(|value| value["scores"]["performance"].as_u64());
+    let lh_seo = lh.and_then(|value| value["scores"]["seo"].as_u64());
     let templates: Vec<(String, u64)> = coverage
         .get("templates")
         .and_then(Value::as_array)
@@ -346,30 +390,9 @@ pub fn render_report_html(
         })
         .unwrap_or_default();
     let coverage_items = [
-        (
-            "Найдено URL",
-            coverage
-                .get("found_urls")
-                .and_then(Value::as_u64)
-                .unwrap_or(0)
-                .to_string(),
-        ),
-        (
-            "Проверено глубоко",
-            coverage
-                .get("checked_deep")
-                .and_then(Value::as_u64)
-                .unwrap_or(0)
-                .to_string(),
-        ),
-        (
-            "Шаблонов",
-            coverage
-                .get("templates_count")
-                .and_then(Value::as_u64)
-                .unwrap_or(0)
-                .to_string(),
-        ),
+        ("Найдено URL", found_urls.to_string()),
+        ("Проверено глубоко", checked_deep.to_string()),
+        ("Шаблонов", templates_count.to_string()),
         (
             "robots.txt",
             if coverage
@@ -382,14 +405,7 @@ pub fn render_report_html(
                 "не найден".into()
             },
         ),
-        (
-            "Sitemap URL",
-            coverage
-                .get("sitemap_urls")
-                .and_then(Value::as_u64)
-                .unwrap_or(0)
-                .to_string(),
-        ),
+        ("Sitemap URL", sitemap_urls.to_string()),
         (
             "JS-рендер",
             if coverage
@@ -410,100 +426,205 @@ pub fn render_report_html(
             },
         ),
     ];
+    let mut top: Vec<&Finding> = active.clone();
+    top.sort_by_key(|finding| priority_rank(&finding.priority));
+    top.truncate(5);
+
+    let mut conclusion = if total == 0 {
+        "Критичных проблем не найдено: сайт прошёл основные проверки. Детали и ограничения охвата смотрите ниже.".to_string()
+    } else {
+        let mut text = format!(
+            "Проверено {} страниц из {} найденных URL по {} шаблонам. Найдено {} проблем: {} блокеров, {} важных, {} желательных.",
+            checked_deep, found_urls, templates_count, total, blocker, important, nice
+        );
+        if let (Some(perf), Some(seo)) = (lh_performance, lh_seo) {
+            text.push_str(&format!(
+                " Lighthouse главной: Performance {perf}/100, SEO {seo}/100."
+            ));
+        }
+        if !top.is_empty() {
+            let titles: Vec<String> = top
+                .iter()
+                .take(3)
+                .map(|item| format!("«{}»", item.title))
+                .collect();
+            text.push_str(&format!(" В первую очередь: {}.", titles.join(", ")));
+        }
+        text
+    };
+    if conclusion.is_empty() {
+        conclusion = "Главный вывод не сформирован.".into();
+    }
+
+    let mut section_counts = [0usize; 4];
+    let mut assignee_counts: Vec<(&str, usize)> = vec![
+        ("programmer", 0),
+        ("copywriter", 0),
+        ("content_manager", 0),
+        ("marketer", 0),
+        ("owner", 0),
+    ];
+    for item in &active {
+        let index = match finding_section(item) {
+            ReportSection::Technical => 0,
+            ReportSection::SeoProgrammer => 1,
+            ReportSection::Content => 2,
+            ReportSection::General => 3,
+        };
+        section_counts[index] += 1;
+        for (role, count) in &mut assignee_counts {
+            if item.assignees.iter().any(|item| item == role) {
+                *count += 1;
+            }
+        }
+    }
+    let section_labels = [
+        ("Техническая часть", "technical"),
+        ("SEO у программиста", "seo"),
+        ("Контент", "content"),
+        ("Общие рекомендации", "general"),
+    ];
+    let mut section_bars = String::new();
+    for (index, (label, class_name)) in section_labels.iter().enumerate() {
+        section_bars.push_str(&bar_row(label, section_counts[index], total, class_name));
+    }
+    let mut role_bars = String::new();
+    for (role, count) in &assignee_counts {
+        role_bars.push_str(&bar_row(&assignee_label(role), *count, total, "role"));
+    }
+    if assignee_counts.iter().all(|(_, count)| *count == 0) {
+        role_bars = r#"<p class="empty-note">Исполнители в находках не указаны.</p>"#.into();
+    }
+
+    let lighthouse_card = if let (Some(perf), Some(seo)) = (lh_performance, lh_seo) {
+        format!(
+            r#"<div class="kpi accent"><div class="label">Lighthouse</div><div class="num">{perf} / {seo}</div><div class="sub">Performance · SEO, mobile</div></div>"#
+        )
+    } else {
+        format!(
+            r#"<div class="kpi"><div class="label">Sitemap URL</div><div class="num">{sitemap_urls}</div><div class="sub">адресов в карте сайта</div></div>"#
+        )
+    };
+
     let mut html = String::new();
     html.push_str(
         r#"<!doctype html>
 <html lang="ru"><head><meta charset="utf-8"><title>"#,
     );
     html.push_str(&html_escape(&format!("SEO-аудит {}", session.domain)));
-    html.push_str(
-        r#"</title><style>
-      @page { size: A4; margin: 16mm 15mm; }
+    html.push_str(r#"</title><style>
+      @page { size: A4; }
       * { box-sizing: border-box; }
       html { -webkit-print-color-adjust: exact; print-color-adjust: exact; }
-      body { margin: 0; background: #fff; color: #22272e; font-family: Georgia, 'Times New Roman', serif; font-size: 10.4pt; line-height: 1.48; }
+      body { margin: 0; background: #fff; color: #1c252a; font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Arial, sans-serif; font-size: 9.8pt; line-height: 1.48; }
       h1, h2, h3, p { margin-top: 0; }
-      p { margin-bottom: 2.6mm; }
-      .sans { font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Arial, sans-serif; }
-      .cover { page-break-after: always; break-after: page; }
-      .doc-header { padding-bottom: 5mm; border-bottom: 1.4pt solid #22272e; margin-bottom: 6mm; }
-      .doc-brand { margin-bottom: 8mm; color: #22272e; font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Arial, sans-serif; font-size: 9pt; font-weight: 700; letter-spacing: .02em; }
-      .doc-header h1 { margin: 0 0 2mm; color: #171b21; font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Arial, sans-serif; font-size: 23pt; line-height: 1.15; letter-spacing: -.015em; }
-      .doc-url { margin-bottom: 5mm; color: #5b6470; font-size: 9.5pt; overflow-wrap: anywhere; }
-      .doc-meta { display: flex; flex-wrap: wrap; gap: 2mm 7mm; margin: 0; color: #4c5561; font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Arial, sans-serif; font-size: 8.7pt; }
-      .doc-meta div { display: flex; gap: 1.5mm; }
-      .doc-meta dt { color: #7a828c; }
-      .doc-meta dd { margin: 0; color: #29303a; font-weight: 500; }
-      .report-note { max-width: 82ch; margin: 4mm 0 0; padding: 2.5mm 0; border-top: .5pt solid #d6d8dc; border-bottom: .5pt solid #d6d8dc; color: #4c5561; font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Arial, sans-serif; font-size: 8.8pt; line-height: 1.45; }
-      .report-note b { color: #22272e; font-weight: 600; }
-      .block { margin-bottom: 6mm; }
-      .block > h2 { margin: 0 0 2.5mm; color: #171b21; font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Arial, sans-serif; font-size: 11.5pt; font-weight: 650; letter-spacing: -.005em; }
-      .summary { display: grid; grid-template-columns: 34mm 1fr; gap: 7mm; align-items: start; padding-bottom: 5mm; border-bottom: .5pt solid #d6d8dc; }
-      .summary-number { margin-bottom: 1.5mm; color: #171b21; font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Arial, sans-serif; font-size: 34pt; font-weight: 700; line-height: .95; font-variant-numeric: tabular-nums; }
-      .summary-caption { color: #68707b; font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Arial, sans-serif; font-size: 8.7pt; line-height: 1.3; }
-      .summary-breakdown { display: flex; flex-wrap: wrap; gap: 2mm 7mm; margin-top: 3mm; color: #4c5561; font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Arial, sans-serif; font-size: 8.5pt; }
-      .summary-breakdown b { color: #171b21; font-weight: 600; }
-      .top-label { margin-bottom: 1.5mm; color: #68707b; font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Arial, sans-serif; font-size: 8.5pt; font-weight: 600; }
-      .top-list { list-style: none; margin: 0; padding: 0; }
-      .top-item { display: grid; grid-template-columns: 5.5mm 1fr auto; gap: 0 3mm; align-items: baseline; padding: 1.7mm 0; border-bottom: .5pt solid #e2e4e8; font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Arial, sans-serif; font-size: 9.2pt; }
+      p { margin-bottom: 2.4mm; }
+      .cover { padding-bottom: 4mm; }
+      .doc-header { position: relative; overflow: hidden; margin-bottom: 3.5mm; padding: 5.5mm 7mm 5mm; border-radius: 12px; background: #102a33; color: #f4f8f7; }
+      .doc-header::after { content: ''; position: absolute; right: -16mm; top: -22mm; width: 78mm; height: 78mm; border-radius: 50%; background: #1b4c55; opacity: .55; }
+      .doc-brand { position: relative; z-index: 1; margin-bottom: 3mm; color: #9ec9c8; font-size: 7.5pt; font-weight: 700; letter-spacing: .12em; text-transform: uppercase; }
+      .doc-header h1 { position: relative; z-index: 1; max-width: 140mm; margin: 0 0 1.8mm; color: #fff; font-size: 23pt; line-height: 1.1; letter-spacing: -.02em; }
+      .doc-url { position: relative; z-index: 1; margin-bottom: 3.2mm; color: #b9d1d3; font-size: 8.7pt; overflow-wrap: anywhere; }
+      .doc-meta { position: relative; z-index: 1; display: flex; flex-wrap: wrap; gap: 1.8mm 6mm; margin: 0; color: #b9d1d3; font-size: 8.3pt; }
+      .doc-meta div { display: flex; gap: 1.4mm; }
+      .doc-meta dt { color: #8fb2b4; }
+      .doc-meta dd { margin: 0; color: #f4f8f7; font-weight: 600; }
+      .report-note { margin: 0 0 3.2mm; padding: 2.4mm 3.5mm; border: .5pt solid #cfe0de; border-radius: 8px; background: #f5faf9; color: #52666b; font-size: 8.1pt; line-height: 1.4; }
+      .report-note b { color: #1c252a; font-weight: 650; }
+      .block { margin-bottom: 3.2mm; }
+      .block > h2 { margin: 0 0 2mm; color: #172026; font-size: 12.8pt; font-weight: 700; letter-spacing: -.01em; }
+      .summary { display: grid; grid-template-columns: repeat(3, 1fr); gap: 2.2mm; margin-bottom: 2.8mm; }
+      .kpi { padding: 2.3mm 3mm 2.2mm; border: .5pt solid #dbe2df; border-radius: 8px; background: #fff; }
+      .kpi .label { margin-bottom: 1mm; color: #68747b; font-size: 6.8pt; font-weight: 700; letter-spacing: .07em; text-transform: uppercase; }
+      .kpi .num { margin-bottom: .6mm; color: #172026; font-size: 17.5pt; font-weight: 750; line-height: 1; font-variant-numeric: tabular-nums; }
+      .kpi .sub { color: #68747b; font-size: 7.2pt; line-height: 1.25; }
+      .kpi.blocker { background: #fbeeed; border-color: #ecc9c5; }
+      .kpi.blocker .num { color: #9b2c23; }
+      .kpi.important { background: #fbf4e8; border-color: #ead8b7; }
+      .kpi.important .num { color: #875015; }
+      .kpi.nice { background: #eef4f8; border-color: #d3e0e9; }
+      .kpi.nice .num { color: #3f5f77; }
+      .kpi.accent { background: #e9f3f2; border-color: #c8dfdc; }
+      .kpi.accent .num { color: #1f5f66; }
+      .conclusion { margin-bottom: 3.2mm; padding: 2.8mm 3.8mm 2.6mm 4mm; border-left: 1.4mm solid #1f5f66; border-radius: 0 8px 8px 0; background: #edf5f4; }
+      .conclusion .label { margin-bottom: 1mm; color: #1f5f66; font-size: 7.1pt; font-weight: 750; letter-spacing: .1em; text-transform: uppercase; }
+      .conclusion p { margin: 0; color: #1c252a; font-size: 9.2pt; line-height: 1.44; }
+      .top-label { margin-bottom: 1.5mm; color: #68747b; font-size: 7.8pt; font-weight: 700; letter-spacing: .07em; text-transform: uppercase; }
+      .top-list { list-style: none; margin: 0 0 3.2mm; padding: 0; }
+      .top-item { display: grid; grid-template-columns: 6mm 1fr auto; gap: 0 3mm; align-items: baseline; padding: 1.15mm 0; border-bottom: .5pt solid #e1e6e4; font-size: 8.9pt; }
       .top-item:last-child { border-bottom: none; }
-      .top-item .idx { color: #7a828c; font-variant-numeric: tabular-nums; }
-      .top-item .title { color: #22272e; line-height: 1.35; }
-      .coverage-list { display: grid; grid-template-columns: 1fr 1fr; gap: 0 9mm; margin: 0; }
-      .coverage-item { display: flex; justify-content: space-between; gap: 3mm; padding: 1.4mm 0; border-bottom: .5pt solid #e4e6ea; font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Arial, sans-serif; font-size: 8.6pt; }
-      .coverage-item dt { color: #68707b; }
-      .coverage-item dd { margin: 0; color: #22272e; font-weight: 500; text-align: right; }
-      .templates { margin-top: 2.5mm; color: #68707b; font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Arial, sans-serif; font-size: 8.2pt; line-height: 1.45; overflow-wrap: anywhere; }
-      .empty-good { padding: 3mm 0; border-top: .5pt solid #d6d8dc; border-bottom: .5pt solid #d6d8dc; color: #2f5d45; font-size: 9.5pt; }
-      .priority { font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Arial, sans-serif; font-size: 8.1pt; font-weight: 600; white-space: nowrap; }
-      .priority.blocker { color: #991b1b; }
-      .priority.important { color: #8a4b0f; }
+      .top-item .idx { display: inline-flex; align-items: center; justify-content: center; width: 4.6mm; height: 4.6mm; border-radius: 50%; background: #e6f0ef; color: #1f5f66; font-size: 7.6pt; font-weight: 700; }
+      .top-item .title { color: #1c252a; line-height: 1.35; }
+      .priority { font-size: 7.8pt; font-weight: 650; white-space: nowrap; }
+      .priority.blocker { color: #9b2c23; }
+      .priority.important { color: #875015; }
       .priority.nice { color: #46627a; }
-      .section { margin-top: 7mm; }
-      .section-intro { page-break-inside: avoid; break-inside: avoid; page-break-after: avoid; break-after: avoid; }
-      .section-intro + .finding { page-break-before: avoid; break-before: avoid; }
-      .section-head { display: flex; align-items: baseline; gap: 3mm; padding-bottom: 1.8mm; border-bottom: 1pt solid #22272e; margin-bottom: 2.5mm; }
-      .section-head h2 { margin: 0; color: #171b21; font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Arial, sans-serif; font-size: 15pt; line-height: 1.2; letter-spacing: -.01em; }
-      .section-count { color: #68707b; font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Arial, sans-serif; font-size: 8.5pt; font-weight: 500; white-space: nowrap; }
-      .section-lead { max-width: 74ch; margin-bottom: 4.5mm; color: #68707b; font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Arial, sans-serif; font-size: 8.9pt; line-height: 1.45; page-break-after: avoid; break-after: avoid; }
-      .finding { margin-bottom: 4.5mm; padding-bottom: 4.5mm; border-bottom: .5pt solid #d6d8dc; page-break-inside: avoid; break-inside: avoid; }
-      .finding:last-child { margin-bottom: 0; border-bottom: none; }
-      .finding-head { display: flex; align-items: baseline; justify-content: space-between; gap: 5mm; margin-bottom: 1.4mm; }
-      .finding-head h3 { margin: 0; color: #171b21; font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Arial, sans-serif; font-size: 11.3pt; font-weight: 650; line-height: 1.32; }
+      .insight-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 2.6mm; margin-bottom: 0; }
+      .panel { padding: 2.7mm 3.4mm; border: .5pt solid #dbe2df; border-radius: 8px; background: #fff; }
+      .panel h3 { margin: 0 0 1.8mm; color: #68747b; font-size: 6.9pt; font-weight: 750; letter-spacing: .08em; text-transform: uppercase; }
+      .bar-row { margin-bottom: 1.45mm; }
+      .bar-row:last-child { margin-bottom: 0; }
+      .bar-label { display: flex; justify-content: space-between; gap: 3mm; margin-bottom: .6mm; color: #34444a; font-size: 7.7pt; }
+      .bar-label b { color: #1c252a; font-weight: 650; font-variant-numeric: tabular-nums; }
+      .bar-track { height: 2mm; overflow: hidden; border-radius: 999px; background: #edf1ef; }
+      .bar-fill { height: 100%; border-radius: 999px; background: #1f5f66; }
+      .bar-fill.blocker { background: #a8443c; }
+      .bar-fill.important { background: #c08b45; }
+      .bar-fill.nice { background: #7e9bb0; }
+      .bar-fill.seo { background: #3e7f86; }
+      .bar-fill.content { background: #5b8f72; }
+      .bar-fill.general { background: #8c7c9d; }
+      .bar-fill.role { background: #6f8f99; }
+      .empty-note { margin: 0; color: #68747b; font-size: 8.2pt; }
+      .boundaries { margin-top: 1mm; padding: 3mm 4mm; border-radius: 8px; background: #f5f7f6; color: #5d6b70; font-size: 8pt; line-height: 1.45; }
+      .boundaries b { color: #1c252a; font-weight: 650; }
+      .details-page { break-before: page; page-break-before: always; padding-top: 1mm; }
+      .coverage-list { display: grid; grid-template-columns: 1fr 1fr; gap: 0 8mm; margin: 0 0 2mm; }
+      .coverage-item { display: flex; justify-content: space-between; gap: 3mm; padding: 1.5mm 0; border-bottom: .5pt solid #e1e6e4; font-size: 8.6pt; }
+      .coverage-item dt { color: #68747b; }
+      .coverage-item dd { margin: 0; color: #1c252a; font-weight: 600; text-align: right; }
+      .templates { margin: 2.2mm 0 0; color: #68747b; font-size: 8.1pt; line-height: 1.45; overflow-wrap: anywhere; }
+      .templates b { color: #34444a; font-weight: 650; }
+      .section { margin-top: 5.5mm; }
+      .section-intro { break-inside: avoid; page-break-inside: avoid; }
+      .section-head { display: flex; align-items: baseline; gap: 3mm; padding-bottom: 1.7mm; margin-bottom: 2.2mm; border-bottom: 1.2pt solid #1c252a; }
+      .section-head h2 { margin: 0; color: #172026; font-size: 15pt; line-height: 1.2; letter-spacing: -.01em; }
+      .section-count { color: #68747b; font-size: 8.3pt; font-weight: 600; white-space: nowrap; }
+      .section-lead { max-width: 78ch; margin-bottom: 4mm; color: #68747b; font-size: 8.7pt; line-height: 1.45; break-after: avoid; page-break-after: avoid; }
+      .finding { margin-bottom: 3.2mm; padding: 3.5mm 4mm 3.4mm; border: .5pt solid #dbe2df; border-radius: 8px; background: #fff; break-inside: avoid; page-break-inside: avoid; }
+      .finding-head { display: flex; align-items: baseline; justify-content: space-between; gap: 5mm; margin-bottom: 1.2mm; }
+      .finding-head h3 { margin: 0; color: #172026; font-size: 11pt; font-weight: 700; line-height: 1.3; }
       .finding-labels { flex: none; white-space: nowrap; }
-      .status { margin-left: 3mm; color: #68707b; font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Arial, sans-serif; font-size: 8.1pt; }
-      .finding-roles { margin-bottom: 2mm; color: #68707b; font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Arial, sans-serif; font-size: 8.3pt; }
-      .finding-block { margin-top: 2.2mm; }
-      .finding-block .label { margin-bottom: .7mm; color: #68707b; font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Arial, sans-serif; font-size: 8pt; font-weight: 600; }
+      .status-pill { margin-left: 2.5mm; padding: 1.2mm 2.2mm; border-radius: 999px; background: #eef2f1; color: #5d6b70; font-size: 7.3pt; font-weight: 600; }
+      .finding-roles { margin-bottom: 1.8mm; color: #68747b; font-size: 8pt; }
+      .finding-roles span { margin-right: 1.5mm; color: #8a969a; font-size: 7pt; font-weight: 700; letter-spacing: .06em; text-transform: uppercase; }
+      .finding-block { margin-top: 2mm; }
+      .finding-block .label { margin-bottom: .6mm; color: #7a878c; font-size: 7.2pt; font-weight: 700; letter-spacing: .06em; text-transform: uppercase; }
       .finding-block p { margin-bottom: 0; }
-      .target { color: #2f3640; font-family: 'SF Mono', Menlo, Consolas, monospace; font-size: 8.4pt; overflow-wrap: anywhere; }
-      .finding-block a { color: #2f4f6f; text-decoration: underline; text-decoration-thickness: .4pt; text-underline-offset: 1pt; overflow-wrap: anywhere; }
+      .target { color: #34444a; font-family: 'SF Mono', Menlo, Consolas, monospace; font-size: 8pt; overflow-wrap: anywhere; }
+      .finding-block a { color: #2f5f66; text-decoration: underline; text-decoration-thickness: .4pt; text-underline-offset: 1pt; overflow-wrap: anywhere; }
       .finding-pages { list-style: none; margin: 0; padding: 0; }
       .finding-pages li { margin: 0 0 1.2mm; line-height: 1.4; overflow-wrap: anywhere; }
       .finding-pages li:last-child { margin-bottom: 0; }
-      .page-template { color: #2f3640; font-family: 'SF Mono', Menlo, Consolas, monospace; font-size: 8.5pt; }
-      .page-count { color: #68707b; font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Arial, sans-serif; font-size: 8.2pt; white-space: nowrap; }
-      .hypothesis { margin: 1.8mm 0 0; color: #7a4b12; font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Arial, sans-serif; font-size: 8.3pt; }
-      .status-list { list-style: none; margin: 0; padding: 0; }
-      .status-list li { display: flex; justify-content: space-between; gap: 5mm; padding: 1.8mm 0; border-bottom: .5pt solid #e2e4e8; font-size: 9.5pt; page-break-inside: avoid; break-inside: avoid; }
-      .status-list li:last-child { border-bottom: none; }
-      .status-list .name { color: #22272e; }
-      .status-list .badge { color: #68707b; font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Arial, sans-serif; font-size: 8.2pt; white-space: nowrap; }
-      .method { max-width: 74ch; margin-bottom: 5mm; color: #5b6470; font-size: 9.2pt; }
-      .footer-note { margin: 0; padding-top: 2.5mm; border-top: .5pt solid #d6d8dc; color: #7a828c; font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Arial, sans-serif; font-size: 8.1pt; }
+      .page-template { color: #34444a; font-family: 'SF Mono', Menlo, Consolas, monospace; font-size: 8.2pt; }
+      .page-count { color: #68747b; font-size: 7.8pt; white-space: nowrap; }
+      .finding-block.recommendation { padding: 2.4mm 3mm; border-radius: 6px; background: #f3f8f7; }
+      .finding-block.recommendation .label { color: #1f5f66; }
+      .hypothesis { margin: 1.8mm 0 0; color: #875015; font-size: 8pt; }
+      .empty-good { padding: 3mm 4mm; border-radius: 8px; background: #edf5f4; color: #215a4b; font-size: 9.5pt; }
+      .status-table { width: 100%; border-collapse: collapse; margin-top: 2mm; }
+      .status-table th { padding: 1.6mm 1.5mm; border-bottom: .9pt solid #1c252a; color: #68747b; font-size: 7.3pt; font-weight: 700; letter-spacing: .06em; text-transform: uppercase; text-align: left; }
+      .status-table td { padding: 1.8mm 1.5mm; border-bottom: .4pt solid #e1e6e4; font-size: 8.5pt; vertical-align: top; break-inside: avoid; }
+      .status-table .name { color: #1c252a; }
+      .status-table .badge { color: #68747b; white-space: nowrap; }
+      .method { max-width: 80ch; margin-bottom: 4mm; color: #5d6b70; font-size: 8.9pt; line-height: 1.5; }
+      .footer-note { margin: 0; padding-top: 2.5mm; border-top: .5pt solid #dbe2df; color: #8a969a; font-size: 7.8pt; }
     </style></head><body>
 "#,
     );
-    let total = blocker + important + nice;
-    let mut top: Vec<&Finding> = findings
-        .iter()
-        .filter(|finding| finding_is_active(finding))
-        .collect();
-    top.sort_by_key(|finding| priority_rank(&finding.priority));
-    top.truncate(5);
 
     html.push_str(r#"<section class="cover">"#);
-    html.push_str(r#"<header class="doc-header"><div class="doc-brand">SEO-S</div>"#);
+    html.push_str(r#"<header class="doc-header"><div class="doc-brand">SEO-S · SEO-АУДИТ</div>"#);
     html.push_str(&format!(
         "<h1>SEO-аудит: {}</h1>",
         html_escape(&session.domain)
@@ -513,14 +634,7 @@ pub fn render_report_html(
         html_escape(&session.start_url)
     ));
     html.push_str(r#"<dl class="doc-meta">"#);
-    html.push_str(&format!(
-        r#"<div><dt>Тип</dt><dd>{}</dd></div>"#,
-        if reaudit {
-            "повторный"
-        } else {
-            "первичный"
-        }
-    ));
+    html.push_str(&format!(r#"<div><dt>Тип</dt><dd>{audit_type}</dd></div>"#));
     html.push_str(&format!(
         r#"<div><dt>Дата</dt><dd>{}</dd></div>"#,
         html_escape(&started)
@@ -530,32 +644,44 @@ pub fn render_report_html(
         audit.id
     ));
     html.push_str(&format!(
-        r#"<div><dt>Отчёт</dt><dd>{}</dd></div>"#,
-        if is_final {
-            "итоговый"
-        } else {
-            "промежуточный"
-        }
+        r#"<div><dt>Отчёт</dt><dd>{report_label}</dd></div>"#
     ));
-    html.push_str("</dl>");
+    html.push_str("</dl></header>");
     if is_final {
         html.push_str(r#"<p class="report-note"><b>Итоговый отчёт.</b> Учитывает все находки, включая добавленные после анализа ИИ.</p>"#);
     } else {
         html.push_str(r#"<p class="report-note"><b>Промежуточный отчёт.</b> Сформирован сразу после обхода, до анализа ИИ. Полный отчёт с выводами анализа появится отдельным документом.</p>"#);
     }
-    html.push_str("</header>");
 
     html.push_str(r#"<section class="block"><h2>Краткая выжимка</h2><div class="summary">"#);
     html.push_str(&format!(
-        r#"<div><div class="summary-number">{total}</div><div class="summary-caption">проблем требуют внимания</div><div class="summary-breakdown"><span>Блокеры <b>{blocker}</b></span><span>Важно <b>{important}</b></span><span>Желательно <b>{nice}</b></span></div></div>"#
+        r#"<div class="kpi"><div class="label">Всего находок</div><div class="num">{total}</div><div class="sub">активных проблем</div></div>"#
     ));
-    html.push_str("<div>");
+    html.push_str(&format!(
+        r#"<div class="kpi blocker"><div class="label">Блокеры</div><div class="num">{blocker}</div><div class="sub">мешают индексации и доступности</div></div>"#
+    ));
+    html.push_str(&format!(
+        r#"<div class="kpi important"><div class="label">Важно</div><div class="num">{important}</div><div class="sub">влияют на трафик, клики и качество</div></div>"#
+    ));
+    html.push_str(&format!(
+        r#"<div class="kpi nice"><div class="label">Желательно</div><div class="num">{nice}</div><div class="sub">гигиена и улучшения</div></div>"#
+    ));
+    html.push_str(&format!(
+        r#"<div class="kpi"><div class="label">Проверено страниц</div><div class="num">{checked_deep}</div><div class="sub">найдено URL: {found_urls} · шаблонов: {templates_count}</div></div>"#
+    ));
+    html.push_str(&lighthouse_card);
+    html.push_str("</div>");
+    html.push_str(&format!(
+        r#"<div class="conclusion"><div class="label">Главный вывод</div><p>{}</p></div>"#,
+        html_escape(&conclusion)
+    ));
+    html.push_str("</section>");
+
+    html.push_str(r#"<section class="block"><h2>Что делать в первую очередь</h2>"#);
     if top.is_empty() {
         html.push_str(r#"<p class="empty-good">Критичных проблем не найдено: сайт прошёл основные проверки. Детали и ограничения охвата смотрите ниже.</p>"#);
     } else {
-        html.push_str(
-            r#"<div class="top-label">Что делать в первую очередь</div><ol class="top-list">"#,
-        );
+        html.push_str(r#"<ol class="top-list">"#);
         for (index, item) in top.iter().enumerate() {
             let badge_class = match item.priority.as_str() {
                 "blocker" => "blocker",
@@ -571,9 +697,19 @@ pub fn render_report_html(
         }
         html.push_str("</ol>");
     }
-    html.push_str("</div></div></section>");
+    html.push_str("</section>");
 
-    html.push_str(r#"<section class="block"><h2>Охват аудита</h2><dl class="coverage-list">"#);
+    html.push_str(r#"<section class="block"><div class="insight-grid">"#);
+    html.push_str(&format!(
+        r#"<div class="panel"><h3>Находки по разделам</h3>{section_bars}</div><div class="panel"><h3>По исполнителям</h3>{role_bars}</div>"#
+    ));
+    html.push_str("</div>");
+    html.push_str(&format!(
+        r#"<div class="boundaries"><b>В работе:</b> найдено URL — {found_urls}, проверено глубоко — {checked_deep}, шаблонов — {templates_count}. Подробный охват, Lighthouse и ограничения проверки — на следующей странице.</div>"#
+    ));
+    html.push_str("</section></section>");
+
+    html.push_str(r#"<section class="block details-page"><h2>Охват и ограничения</h2><dl class="coverage-list">"#);
     for (label, value) in coverage_items {
         html.push_str(&format!(
             r#"<div class="coverage-item"><dt>{}</dt><dd>{}</dd></div>"#,
@@ -763,7 +899,7 @@ pub fn render_report_html(
             suffix = suffix
         ));
     }
-    html.push_str("</section></section>");
+    html.push_str("</section>");
 
     let mut sections: [(&str, &str, ReportSection, Vec<&Finding>); 4] = [
         (
@@ -831,20 +967,20 @@ pub fn render_report_html(
         .collect();
     if !changes.is_empty() {
         html.push_str(&format!(
-            r#"<section class="section"><div class="section-head"><h2>Статусы находок</h2><span class="section-count">Находок: {}</span></div><ul class="status-list">"#,
+            r#"<section class="section"><div class="section-head"><h2>Статусы находок</h2><span class="section-count">Находок: {}</span></div><table class="status-table"><thead><tr><th>Находка</th><th>Статус</th></tr></thead><tbody>"#,
             changes.len()
         ));
         for item in changes {
             html.push_str(&format!(
-                r#"<li><span class="name">{}</span><span class="badge">{}</span></li>"#,
+                r#"<tr><td class="name">{}</td><td class="badge">{}</td></tr>"#,
                 html_escape(&item.title),
                 html_escape(status_label(item.run_status.as_deref().unwrap_or("")))
             ));
         }
-        html.push_str("</ul></section>");
+        html.push_str("</tbody></table></section>");
     }
 
-    html.push_str(r#"<section class="section"><div class="section-head"><h2>Методика</h2></div><p class="method">Аудит проведён снаружи сайта по публичным страницам: обнаружение URL по sitemap и внутренним ссылкам, проверка robots.txt и sitemap, технические и on-page проверки, замеры скорости, анализ контента и бизнес-смысла моделью. Использованы только бесплатные источники и инструменты приложения. Внешние входящие ссылки и данные закрытых разделов не проверялись. Если охват ограничен — это указано в блоке «Охват аудита».</p><p class="footer-note">Сформировано SEO-S. Факты проверены инструментами, спорные выводы помечены как гипотезы.</p></section>"#);
+    html.push_str(r#"<section class="section"><div class="section-head"><h2>Методика</h2></div><p class="method">Аудит проведён снаружи сайта по публичным страницам: обнаружение URL по sitemap и внутренним ссылкам, проверка robots.txt и sitemap, технические и on-page проверки, замеры скорости, анализ контента и бизнес-смысла моделью. Использованы только бесплатные источники и инструменты приложения. Внешние входящие ссылки и данные закрытых разделов не проверялись. Если охват ограничен — это указано в блоке «Охват и ограничения».</p><p class="footer-note">Сформировано SEO-S. Факты проверены инструментами, спорные выводы помечены как гипотезы.</p></section>"#);
     html.push_str("</body></html>");
     html
 }
@@ -892,7 +1028,17 @@ pub fn generate_report(
     let domain = sanitize_filename(&session.domain);
     let stage_slug = if is_final { "final" } else { "intermediate" };
     let pdf_path = reports_dir.join(format!("{domain}-seo-audit-{stage_slug}-{stamp}.pdf"));
-    let pdf = browser::html_to_pdf(&html)?;
+    let date = audit.started_at.chars().take(10).collect::<String>();
+    let header = format!(
+        r#"<div style="width:100%;padding:0 14mm 3px;border-bottom:0.5px solid #dbe2df;color:#68747b;font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Arial,sans-serif;font-size:8px;display:flex;justify-content:space-between;"><span style="font-weight:600;letter-spacing:.08em;">SEO-S · SEO-АУДИТ</span><span>{} · {}</span></div>"#,
+        escape_html(&session.domain),
+        escape_html(&date)
+    );
+    let footer = format!(
+        r#"<div style="width:100%;padding:3px 14mm 0;border-top:0.5px solid #dbe2df;color:#68747b;font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Arial,sans-serif;font-size:8px;display:flex;justify-content:space-between;"><span>{} · SEO-S</span><span>стр. <span class="pageNumber"></span> из <span class="totalPages"></span></span></div>"#,
+        escape_html(&session.domain)
+    );
+    let pdf = browser::html_to_pdf_with_header_footer(&html, &header, &footer)?;
     fs::write(&pdf_path, &pdf)?;
     let title = format!(
         "SEO-аудит {} — {} отчёт от {}",

@@ -1,6 +1,6 @@
 [package]
 name = "seo-s"
-version = "1.3.0"
+version = "1.4.0"
 description = "SEO-S — десктопный SEO-аудитор с ИИ-агентом"
 authors = ["SEO-S"]
 edition = "2021"

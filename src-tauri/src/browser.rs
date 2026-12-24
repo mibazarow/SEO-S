@@ -322,7 +322,10 @@ pub fn metrics(url: &str) -> Result<BrowserMetrics, AppError> {
 }
 
 /// Рендерит произвольный HTML в PDF через тот же headless Chrome.
-pub fn html_to_pdf(html: &str) -> Result<Vec<u8>, AppError> {
+fn render_pdf(
+    html: &str,
+    options: headless_chrome::types::PrintToPdfOptions,
+) -> Result<Vec<u8>, AppError> {
     let browser = launch()?;
     let tab = browser
         .new_tab()
@@ -334,15 +337,46 @@ pub fn html_to_pdf(html: &str) -> Result<Vec<u8>, AppError> {
     tab.evaluate(&script, true)
         .map_err(|e| AppError::Tool(format!("HTML не загружен: {e}")))?;
     std::thread::sleep(Duration::from_millis(300));
-    let options = headless_chrome::types::PrintToPdfOptions {
-        paper_width: Some(8.27),
-        paper_height: Some(11.69),
-        print_background: Some(true),
-        prefer_css_page_size: Some(true),
-        ..Default::default()
-    };
     tab.print_to_pdf(Some(options))
         .map_err(|e| AppError::Tool(format!("PDF не создан: {e}")))
+}
+
+pub fn html_to_pdf(html: &str) -> Result<Vec<u8>, AppError> {
+    render_pdf(
+        html,
+        headless_chrome::types::PrintToPdfOptions {
+            paper_width: Some(8.27),
+            paper_height: Some(11.69),
+            print_background: Some(true),
+            prefer_css_page_size: Some(true),
+            ..Default::default()
+        },
+    )
+}
+
+/// PDF с верхним и нижним колонтитулом на каждой странице (для отчётов аудита).
+pub fn html_to_pdf_with_header_footer(
+    html: &str,
+    header: &str,
+    footer: &str,
+) -> Result<Vec<u8>, AppError> {
+    render_pdf(
+        html,
+        headless_chrome::types::PrintToPdfOptions {
+            paper_width: Some(8.27),
+            paper_height: Some(11.69),
+            margin_top: Some(0.55),
+            margin_bottom: Some(0.55),
+            margin_left: Some(0.55),
+            margin_right: Some(0.55),
+            print_background: Some(true),
+            display_header_footer: Some(true),
+            header_template: Some(header.to_string()),
+            footer_template: Some(footer.to_string()),
+            prefer_css_page_size: Some(false),
+            ..Default::default()
+        },
+    )
 }
 
 #[cfg(test)]
