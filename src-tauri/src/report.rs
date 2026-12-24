@@ -522,7 +522,9 @@ pub fn render_report_html(
       .cover { padding-bottom: 4mm; }
       .doc-header { position: relative; overflow: hidden; margin-bottom: 3.5mm; padding: 5.5mm 7mm 5mm; border-radius: 12px; background: #102a33; color: #f4f8f7; }
       .doc-header::after { content: ''; position: absolute; right: -16mm; top: -22mm; width: 78mm; height: 78mm; border-radius: 50%; background: #1b4c55; opacity: .55; }
-      .doc-brand { position: relative; z-index: 1; margin-bottom: 3mm; color: #9ec9c8; font-size: 7.5pt; font-weight: 700; letter-spacing: .12em; text-transform: uppercase; }
+      .doc-brand { position: relative; z-index: 1; display: flex; justify-content: space-between; align-items: baseline; gap: 4mm; margin-bottom: 3mm; color: #9ec9c8; font-size: 7.5pt; font-weight: 700; letter-spacing: .12em; text-transform: uppercase; }
+      .doc-author { color: #cfe6e4; font-size: 8pt; font-weight: 600; letter-spacing: 0; text-transform: none; text-decoration: underline; text-decoration-thickness: .4pt; text-underline-offset: 2pt; }
+      .doc-author:hover { color: #fff; }
       .doc-header h1 { position: relative; z-index: 1; max-width: 140mm; margin: 0 0 1.8mm; color: #fff; font-size: 23pt; line-height: 1.1; letter-spacing: -.02em; }
       .doc-url { position: relative; z-index: 1; margin-bottom: 3.2mm; color: #b9d1d3; font-size: 8.7pt; overflow-wrap: anywhere; }
       .doc-meta { position: relative; z-index: 1; display: flex; flex-wrap: wrap; gap: 1.8mm 6mm; margin: 0; color: #b9d1d3; font-size: 8.3pt; }
@@ -619,12 +621,13 @@ pub fn render_report_html(
       .status-table .badge { color: #68747b; white-space: nowrap; }
       .method { max-width: 80ch; margin-bottom: 4mm; color: #5d6b70; font-size: 8.9pt; line-height: 1.5; }
       .footer-note { margin: 0; padding-top: 2.5mm; border-top: .5pt solid #dbe2df; color: #8a969a; font-size: 7.8pt; }
+      .footer-note a { color: #2f5f66; text-decoration: underline; text-decoration-thickness: .4pt; text-underline-offset: 1pt; }
     </style></head><body>
 "#,
     );
 
     html.push_str(r#"<section class="cover">"#);
-    html.push_str(r#"<header class="doc-header"><div class="doc-brand">SEO-S · SEO-АУДИТ</div>"#);
+    html.push_str(r#"<header class="doc-header"><div class="doc-brand"><span>SEO-S · SEO-АУДИТ</span><a class="doc-author" href="https://bazarow.ru/">Разработано Михаилом Базаровым · bazarow.ru</a></div>"#);
     html.push_str(&format!(
         "<h1>SEO-аудит: {}</h1>",
         html_escape(&session.domain)
@@ -980,7 +983,7 @@ pub fn render_report_html(
         html.push_str("</tbody></table></section>");
     }
 
-    html.push_str(r#"<section class="section"><div class="section-head"><h2>Методика</h2></div><p class="method">Аудит проведён снаружи сайта по публичным страницам: обнаружение URL по sitemap и внутренним ссылкам, проверка robots.txt и sitemap, технические и on-page проверки, замеры скорости, анализ контента и бизнес-смысла моделью. Использованы только бесплатные источники и инструменты приложения. Внешние входящие ссылки и данные закрытых разделов не проверялись. Если охват ограничен — это указано в блоке «Охват и ограничения».</p><p class="footer-note">Сформировано SEO-S. Факты проверены инструментами, спорные выводы помечены как гипотезы.</p></section>"#);
+    html.push_str(r#"<section class="section"><div class="section-head"><h2>Методика</h2></div><p class="method">Аудит проведён снаружи сайта по публичным страницам: обнаружение URL по sitemap и внутренним ссылкам, проверка robots.txt и sitemap, технические и on-page проверки, замеры скорости, анализ контента и бизнес-смысла моделью. Использованы только бесплатные источники и инструменты приложения. Внешние входящие ссылки и данные закрытых разделов не проверялись. Если охват ограничен — это указано в блоке «Охват и ограничения».</p><p class="footer-note">Сформировано в SEO-S. Автор приложения — Михаил Базаров, <a href="https://bazarow.ru/">bazarow.ru</a>. Факты проверены инструментами, спорные выводы помечены как гипотезы.</p></section>"#);
     html.push_str("</body></html>");
     html
 }
@@ -1035,7 +1038,7 @@ pub fn generate_report(
         escape_html(&date)
     );
     let footer = format!(
-        r#"<div style="width:100%;padding:3px 14mm 0;border-top:0.5px solid #dbe2df;color:#68747b;font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Arial,sans-serif;font-size:8px;display:flex;justify-content:space-between;"><span>{} · SEO-S</span><span>стр. <span class="pageNumber"></span> из <span class="totalPages"></span></span></div>"#,
+        r#"<div style="width:100%;padding:3px 14mm 0;border-top:0.5px solid #dbe2df;color:#68747b;font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Arial,sans-serif;font-size:8px;display:flex;justify-content:space-between;gap:8px;"><span>{} · SEO-S</span><span>Разработано Михаилом Базаровым · bazarow.ru</span><span>стр. <span class="pageNumber"></span> из <span class="totalPages"></span></span></div>"#,
         escape_html(&session.domain)
     );
     let pdf = browser::html_to_pdf_with_header_footer(&html, &header, &footer)?;
@@ -1093,7 +1096,7 @@ pub fn generate_extra_document(
     ));
     if format == "pdf" {
         let html = format!(
-            "<!doctype html><html lang=\"ru\"><head><meta charset=\"utf-8\"><title>{}</title><style>body{{font-family:-apple-system,BlinkMacSystemFont,\"Segoe UI\",Arial,sans-serif;font-size:11pt;line-height:1.45;margin:14mm;color:#1f2937}}h1{{font-size:18pt}}pre{{white-space:pre-wrap;font-family:inherit;font-size:11pt}}</style></head><body><h1>{}</h1><pre>{}</pre></body></html>",
+            "<!doctype html><html lang=\"ru\"><head><meta charset=\"utf-8\"><title>{}</title><style>body{{font-family:-apple-system,BlinkMacSystemFont,\"Segoe UI\",Arial,sans-serif;font-size:11pt;line-height:1.45;margin:14mm;color:#1f2937}}h1{{font-size:18pt}}pre{{white-space:pre-wrap;font-family:inherit;font-size:11pt}}.author{{margin-top:8mm;padding-top:3mm;border-top:.5pt solid #dbe2df;color:#68747b;font-size:8.5pt}}.author a{{color:#1f5f66}}</style></head><body><h1>{}</h1><pre>{}</pre><p class=\"author\">Подготовлено в SEO-S. Автор приложения — Михаил Базаров, <a href=\"https://bazarow.ru/\">bazarow.ru</a>.</p></body></html>",
             escape_html(title),
             escape_html(title),
             escape_html(content)
