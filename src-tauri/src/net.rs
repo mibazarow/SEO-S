@@ -5,6 +5,7 @@ use futures_util::StreamExt;
 use reqwest::header::{HeaderMap, HeaderName, HeaderValue};
 use reqwest::redirect::Policy;
 use reqwest::Url;
+use serde::{Deserialize, Serialize};
 
 use crate::error::AppError;
 
@@ -124,14 +125,23 @@ pub fn browser_user_agent() -> &'static str {
     AGENTS[index]
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct RedirectHop {
+    pub url: String,
+    pub status: u16,
+    pub location: String,
+}
+
+#[derive(Debug, Clone, Default)]
 pub struct FetchResult {
     pub status: u16,
+    pub initial_status: u16,
     pub final_url: String,
     pub headers: Vec<(String, String)>,
     pub body: Vec<u8>,
     pub elapsed_ms: u64,
     pub truncated: bool,
+    pub redirects: Vec<RedirectHop>,
 }
 
 impl FetchResult {
@@ -141,28 +151,9 @@ impl FetchResult {
 }
 
 fn client(profile: UaProfile) -> Result<reqwest::Client, AppError> {
-    let policy = Policy::custom(|attempt| {
-        if attempt.previous().len() > 8 {
-            return attempt.error("слишком много редиректов");
-        }
-        let url = attempt.url();
-        if !matches!(url.scheme(), "http" | "https") {
-            return attempt.error("редирект на недопустимую схему");
-        }
-        if let Some(host) = url.host_str() {
-            if blocked_hostname(host) {
-                return attempt.error("редирект во внутреннюю сеть");
-            }
-            if let Ok(ip) = host.trim_matches(['[', ']']).parse::<IpAddr>() {
-                if !is_public_ip(ip) {
-                    return attempt.error("редирект на непубличный адрес");
-                }
-            }
-        }
-        attempt.follow()
-    });
+    // Редиректы обрабатываем вручную, чтобы проверять каждый хоп на приватные адреса.
     let mut builder = reqwest::Client::builder()
-        .redirect(policy)
+        .redirect(Policy::none())
         .timeout(Duration::from_secs(30))
         .connect_timeout(Duration::from_secs(10))
         .danger_accept_invalid_certs(false);
@@ -207,20 +198,71 @@ pub async fn fetch_url(
     timeout_secs: u64,
     max_bytes: usize,
 ) -> Result<FetchResult, AppError> {
-    let url = validate_url(raw_url)?;
+    let mut url = validate_url(raw_url)?;
     assert_public_host(&url).await?;
     let http = client(profile)?;
     let started = Instant::now();
-    let mut request = http
-        .get(url.clone())
-        .timeout(Duration::from_secs(timeout_secs.max(1)));
-    if profile == UaProfile::Browser {
-        request = request.headers(headers_for_profile(profile));
+    let mut redirects: Vec<RedirectHop> = Vec::new();
+    let deadline = Duration::from_secs(timeout_secs.max(1).saturating_mul(2).max(30));
+    loop {
+        if started.elapsed() > deadline {
+            return Err(AppError::Http(format!(
+                "запрос {url}: превышен лимит времени"
+            )));
+        }
+        let mut request = http
+            .get(url.clone())
+            .timeout(Duration::from_secs(timeout_secs.max(1)));
+        if profile == UaProfile::Browser {
+            request = request.headers(headers_for_profile(profile));
+        }
+        let response = request
+            .send()
+            .await
+            .map_err(|e| AppError::Http(format!("запрос {url}: {e}")))?;
+        let status = response.status().as_u16();
+        if matches!(status, 301 | 302 | 303 | 307 | 308) {
+            if redirects.len() >= 8 {
+                return Err(AppError::Http(format!("слишком много редиректов: {url}")));
+            }
+            let location = response
+                .headers()
+                .get("location")
+                .and_then(|value| value.to_str().ok())
+                .unwrap_or("")
+                .to_string();
+            if location.is_empty() {
+                // 3xx без Location — считаем конечным ответом.
+                return read_response(response, &url, &redirects, started, max_bytes).await;
+            }
+            let next = url
+                .join(&location)
+                .map_err(|e| AppError::Http(format!("некорректный редирект {url}: {e}")))?;
+            let next = validate_url(next.as_str())?;
+            assert_public_host(&next).await?;
+            redirects.push(RedirectHop {
+                url: url.to_string(),
+                status,
+                location: next.to_string(),
+            });
+            url = next;
+            continue;
+        }
+        let mut result = read_response(response, &url, &redirects, started, max_bytes).await?;
+        if result.initial_status == 0 {
+            result.initial_status = status;
+        }
+        return Ok(result);
     }
-    let response = request
-        .send()
-        .await
-        .map_err(|e| AppError::Http(format!("запрос {url}: {e}")))?;
+}
+
+async fn read_response(
+    response: reqwest::Response,
+    _url: &Url,
+    redirects: &[RedirectHop],
+    started: Instant,
+    max_bytes: usize,
+) -> Result<FetchResult, AppError> {
     let status = response.status().as_u16();
     let final_url = response.url().to_string();
     let mut headers = Vec::new();
@@ -243,13 +285,16 @@ pub async fn fetch_url(
         }
         body.extend_from_slice(&chunk);
     }
+    let initial_status = redirects.first().map(|hop| hop.status).unwrap_or(status);
     Ok(FetchResult {
         status,
+        initial_status,
         final_url,
         headers,
         body,
         elapsed_ms: started.elapsed().as_millis() as u64,
         truncated,
+        redirects: redirects.to_vec(),
     })
 }
 
@@ -261,6 +306,14 @@ pub async fn fetch_html(
     let first = fetch_url(url, UaProfile::SelfUa, timeout_secs, max_bytes).await?;
     if needs_browser_profile(&first) {
         if let Ok(second) = fetch_url(url, UaProfile::Browser, timeout_secs, max_bytes).await {
+            if matches!(second.status, 429 | 503) {
+                // короткая пауза и одна повторная попытка на мягкий антибот-лимит
+                tokio::time::sleep(Duration::from_millis(800)).await;
+                if let Ok(third) = fetch_url(url, UaProfile::Browser, timeout_secs, max_bytes).await
+                {
+                    return Ok((third, UaProfile::Browser));
+                }
+            }
             return Ok((second, UaProfile::Browser));
         }
     }

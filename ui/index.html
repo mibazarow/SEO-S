@@ -89,6 +89,10 @@
         </div>
         <ul id="session-list" class="session-list"></ul>
         <div class="sidebar-foot">
+          <div class="sidebar-links">
+            <a class="sidebar-link" href="https://bazarow.ru/" data-external>Разработчик: bazarow.ru</a>
+            <a class="sidebar-link sidebar-link-support" href="https://www.donationalerts.com/r/bazarow_ru" data-external>Поддержать проект</a>
+          </div>
           <div id="sidebar-status" class="sidebar-status"></div>
         </div>
       </aside>
@@ -117,6 +121,7 @@
 
         <nav class="tabs" aria-label="Разделы">
           <button type="button" class="tab active" data-tab="chat">Чат</button>
+          <button type="button" class="tab" data-tab="findings">Находки</button>
           <button type="button" class="tab" data-tab="settings">Настройки</button>
         </nav>
 
@@ -156,6 +161,29 @@
               </div>
             </div>
           </form>
+        </section>
+
+        <section id="tab-findings" class="tab-panel">
+          <div class="findings-page">
+            <div class="section-heading">
+              <h2>Находки аудита</h2>
+              <p class="section-desc">История прогонов, текущие находки и их статусы. Здесь же можно экспортировать список в CSV или JSON.</p>
+            </div>
+            <div id="findings-audits" class="chip-row" role="group" aria-label="Прогоны аудита"></div>
+            <div class="findings-toolbar">
+              <div id="findings-filters" class="chip-row" role="group" aria-label="Фильтр находок">
+                <button type="button" class="chip active" data-filter="all">Все</button>
+                <button type="button" class="chip" data-filter="open">Открытые</button>
+                <button type="button" class="chip" data-filter="fixed">Исправленные</button>
+                <button type="button" class="chip" data-filter="not_checked">Не проверялись</button>
+              </div>
+              <div class="row gap">
+                <button type="button" id="findings-export-csv" class="btn secondary small">Экспорт CSV</button>
+                <button type="button" id="findings-export-json" class="btn secondary small">Экспорт JSON</button>
+              </div>
+            </div>
+            <div id="findings-list" class="findings-list"></div>
+          </div>
         </section>
 
         <section id="tab-settings" class="tab-panel">

@@ -96,11 +96,13 @@ fn launch() -> Result<Browser, AppError> {
     let path = browser_path().ok_or_else(|| {
         AppError::Tool("Chromium не найден: положите chrome-headless-shell в resources/browser или установите Chrome".into())
     })?;
-    let args: Vec<&std::ffi::OsStr> = vec![
+    #[cfg_attr(not(target_os = "linux"), allow(unused_mut))]
+    let mut args: Vec<&std::ffi::OsStr> = vec![
         std::ffi::OsStr::new("--disable-gpu"),
-        std::ffi::OsStr::new("--no-sandbox"),
         std::ffi::OsStr::new("--disable-dev-shm-usage"),
     ];
+    #[cfg(target_os = "linux")]
+    args.push(std::ffi::OsStr::new("--no-sandbox"));
     let options = LaunchOptions {
         headless: true,
         path: Some(path),

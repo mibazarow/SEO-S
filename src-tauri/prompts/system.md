@@ -193,9 +193,19 @@ and marketer.
 - Old findings in the session are a log and a brief for a re-crawl: check
   them first, then do a new crawl and look for new problems.
 - Do not delete old findings or old PDFs. The new report shows the current
-  state and statuses: fixed / still open / regressed / new.
+  state and statuses: fixed / still open / regressed / new / not checked.
+- Start by calling audit_recheck_issues and issue_list. For every old open
+  finding that you can verify on the public site, verify it with tools and
+  update it through issue_update/issue_mark: fixed with evidence of the
+  fix, or open/still_open with fresh evidence. Findings you did not verify
+  remain marked "not checked" in the report; say which ones and why.
 - If the user manually marked a finding as fixed or ignored, still check it
   on the site and report the result honestly.
+- Use the coverage checks list from the audit coverage: checks marked
+  partial or not_checked must either be completed with the available tools
+  (page_inspect, web_fetch, robots_check, sitemap_check, speed_measure,
+  lighthouse_audit, browser_*, Scrapling) or explicitly listed as limitations
+  in the final reply and report.
 
 ## PDF report
 - By default, one shared PDF per audit: simple, tidy, readable, without

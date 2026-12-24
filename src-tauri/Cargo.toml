@@ -1,6 +1,6 @@
 [package]
 name = "seo-s"
-version = "1.0.0"
+version = "1.2.0"
 description = "SEO-S — десктопный SEO-аудитор с ИИ-агентом"
 authors = ["SEO-S"]
 edition = "2021"
@@ -21,7 +21,7 @@ serde_json = "1"
 rusqlite = { version = "0.43.0", features = ["bundled"] }
 thiserror = "2"
 tokio = { version = "1", features = ["time", "macros", "rt-multi-thread", "net", "io-util", "sync", "process", "fs"] }
-reqwest = { version = "0.13.5", default-features = false, features = ["rustls", "http2", "json", "stream"] }
+reqwest = { version = "0.13.5", default-features = false, features = ["rustls", "http2", "json", "stream", "gzip", "brotli", "deflate"] }
 futures-util = "0.3"
 sha2 = "0.10"
 regex = "1"

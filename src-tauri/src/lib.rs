@@ -1,3 +1,4 @@
+#![recursion_limit = "256"]
 mod agent;
 mod analyzer;
 mod audit;
@@ -143,6 +144,7 @@ pub fn run() {
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
+            commands::open_external,
             commands::workspace_status,
             commands::settings_get,
             commands::settings_save,
@@ -160,6 +162,8 @@ pub fn run() {
             commands::audit_cancel,
             commands::audits_list,
             commands::findings_list,
+            commands::audit_findings,
+            commands::export_findings,
             commands::finding_set_status,
             commands::documents_list,
             commands::document_upload,

@@ -7,7 +7,7 @@ use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 
 use crate::error::AppError;
-use crate::net::{fetch_url, UaProfile};
+use crate::net::{fetch_url, RedirectHop, UaProfile};
 use crate::store::NewFinding;
 use crate::urls::{normalize_url, same_site, site_host, template_of};
 
@@ -36,23 +36,45 @@ pub struct PageFacts {
     pub size_bytes: usize,
     pub content_type: String,
     pub title: Option<String>,
+    #[serde(default)]
+    pub title_count: usize,
     pub meta_description: Option<String>,
+    #[serde(default)]
+    pub description_count: usize,
     pub meta_robots: Option<String>,
     #[serde(default)]
     pub x_robots_tag: Option<String>,
     pub canonical: Option<String>,
+    #[serde(default)]
+    pub canonical_count: usize,
     pub lang: Option<String>,
     pub viewport: bool,
     pub h1: Vec<String>,
     pub h1_count: usize,
     pub h2_count: usize,
+    #[serde(default)]
+    pub heading_order_issues: usize,
+    #[serde(default)]
+    pub empty_headings: usize,
     pub word_count: usize,
     pub text_len: usize,
     pub text_sample: String,
     pub images_total: usize,
     pub images_no_alt: usize,
+    #[serde(default)]
+    pub images_without_dimensions: usize,
+    #[serde(default)]
+    pub images_legacy_format: usize,
+    #[serde(default)]
+    pub mixed_content: usize,
+    #[serde(default)]
+    pub resource_urls: Vec<String>,
     pub internal_links: Vec<String>,
     pub external_links: Vec<String>,
+    #[serde(default)]
+    pub internal_nofollow: usize,
+    #[serde(default)]
+    pub empty_anchors: usize,
     pub has_og: bool,
     pub has_twitter: bool,
     pub jsonld_count: usize,
@@ -65,15 +87,23 @@ pub struct PageFacts {
     #[serde(default)]
     pub microdata_types: Vec<String>,
     #[serde(default)]
+    pub microdata_issues: Vec<String>,
+    #[serde(default)]
     pub rdfa_count: usize,
     #[serde(default)]
     pub rdfa_types: Vec<String>,
+    #[serde(default)]
+    pub rdfa_issues: Vec<String>,
     /// Все типы структурированных данных на странице: JSON-LD, Microdata и RDFa.
     #[serde(default)]
     pub structured_data_types: Vec<String>,
     /// Форматы структурированных данных: "json-ld", "microdata", "rdfa".
     #[serde(default)]
     pub structured_data_formats: Vec<String>,
+    #[serde(default)]
+    pub initial_status: u16,
+    #[serde(default)]
+    pub redirects: Vec<RedirectHop>,
     pub hreflang: Vec<(String, String)>,
     pub has_analytics: bool,
     pub js_heavy: bool,
@@ -118,7 +148,15 @@ pub fn analyze_html(
             .filter(|text| !text.is_empty())
     };
 
+    let title_count = select("title")
+        .as_ref()
+        .map(|selector| document.select(selector).count())
+        .unwrap_or(0);
     let title = text_of_first("title");
+    let description_count = select("meta[name='description']")
+        .as_ref()
+        .map(|selector| document.select(selector).count())
+        .unwrap_or(0);
     let meta_description = select("meta[name='description']")
         .and_then(|selector| document.select(&selector).next())
         .and_then(|element| element.value().attr("content"))
@@ -131,6 +169,10 @@ pub fn analyze_html(
             .collect();
         (!values.is_empty()).then(|| values.join(" "))
     });
+    let canonical_count = select("link[rel='canonical']")
+        .as_ref()
+        .map(|selector| document.select(selector).count())
+        .unwrap_or(0);
     let canonical = select("link[rel='canonical']")
         .and_then(|selector| document.select(&selector).next())
         .and_then(|element| element.value().attr("href"))
@@ -158,6 +200,28 @@ pub fn analyze_html(
         .as_ref()
         .map(|selector| document.select(selector).count())
         .unwrap_or(0);
+    let mut heading_order_issues = 0usize;
+    let mut empty_headings = 0usize;
+    if let Some(selector) = select("h1, h2, h3, h4, h5, h6") {
+        let mut prev_level = 0u8;
+        for element in document.select(&selector) {
+            let level = element
+                .value()
+                .name()
+                .chars()
+                .nth(1)
+                .and_then(|ch| ch.to_digit(10))
+                .unwrap_or(0) as u8;
+            let text = collapse_ws(&element.text().collect::<Vec<_>>().join(" "));
+            if text.is_empty() {
+                empty_headings += 1;
+            }
+            if prev_level > 0 && level > prev_level + 1 {
+                heading_order_issues += 1;
+            }
+            prev_level = level;
+        }
+    }
 
     // Видимый текст: не считаем код скриптов/стилей и скрытые блоки контентом.
     let mut raw_text = String::new();
@@ -194,6 +258,8 @@ pub fn analyze_html(
     let mut external_links = Vec::new();
     let mut seen_internal = BTreeSet::new();
     let mut seen_external = BTreeSet::new();
+    let mut internal_nofollow = 0usize;
+    let mut empty_anchors = 0usize;
     let mut has_analytics = false;
     if let Some(selector) = select("a[href]") {
         for element in document.select(&selector) {
@@ -203,7 +269,28 @@ pub fn analyze_html(
             let Some(url) = normalize_url(&doc_base, href) else {
                 continue;
             };
+            let rel = element.value().attr("rel").unwrap_or("").to_lowercase();
+            let nofollow = rel.split_whitespace().any(|part| part == "nofollow");
+            let anchor_text = collapse_ws(&element.text().collect::<Vec<_>>().join(" "));
             if same_site(base, &url) {
+                if nofollow {
+                    internal_nofollow += 1;
+                }
+                if anchor_text.is_empty()
+                    && element
+                        .value()
+                        .attr("aria-label")
+                        .is_none_or(|v| v.trim().is_empty())
+                {
+                    let has_img_alt = element
+                        .select(&Selector::parse("img[alt]").expect("img selector"))
+                        .next()
+                        .and_then(|img| img.value().attr("alt"))
+                        .is_some_and(|alt| !alt.trim().is_empty());
+                    if !has_img_alt {
+                        empty_anchors += 1;
+                    }
+                }
                 let text = url.to_string();
                 if seen_internal.len() < 800 && seen_internal.insert(text.clone()) {
                     internal_links.push(text);
@@ -215,12 +302,71 @@ pub fn analyze_html(
     }
     let mut images_total = 0;
     let mut images_no_alt = 0;
+    let mut images_without_dimensions = 0usize;
+    let mut images_legacy_format = 0usize;
+    let mut resource_urls: Vec<String> = Vec::new();
+    let mut seen_resources = BTreeSet::new();
+    let mut mixed_content = 0usize;
     if let Some(selector) = select("img") {
         for element in document.select(&selector) {
             images_total += 1;
             // alt="" — осознанная декоративная картинка; проблема только без атрибута alt.
             if element.value().attr("alt").is_none() {
                 images_no_alt += 1;
+            }
+            let has_width = element
+                .value()
+                .attr("width")
+                .is_some_and(|value| !value.trim().is_empty() && value.trim() != "0");
+            let has_height = element
+                .value()
+                .attr("height")
+                .is_some_and(|value| !value.trim().is_empty() && value.trim() != "0");
+            if !has_width || !has_height {
+                images_without_dimensions += 1;
+            }
+            if let Some(src) = element.value().attr("src") {
+                let lower = src.split(['?', '#']).next().unwrap_or(src).to_lowercase();
+                if lower.ends_with(".jpg")
+                    || lower.ends_with(".jpeg")
+                    || lower.ends_with(".png")
+                    || lower.ends_with(".gif")
+                {
+                    images_legacy_format += 1;
+                }
+                if let Ok(url) = doc_base.join(src) {
+                    if doc_base.scheme() == "https" && url.scheme() == "http" {
+                        mixed_content += 1;
+                    }
+                    let text = url.to_string();
+                    if seen_resources.len() < 120 && seen_resources.insert(text.clone()) {
+                        resource_urls.push(text);
+                    }
+                }
+            }
+        }
+    }
+    // Ресурсы страницы: скрипты, стили, iframe — для проверки битых ресурсов и mixed content.
+    for (query, attr) in [
+        ("script[src]", "src"),
+        ("link[rel='stylesheet'][href]", "href"),
+        ("iframe[src]", "src"),
+    ] {
+        if let Some(selector) = select(query) {
+            for element in document.select(&selector) {
+                let Some(raw) = element.value().attr(attr) else {
+                    continue;
+                };
+                let Ok(url) = doc_base.join(raw) else {
+                    continue;
+                };
+                if doc_base.scheme() == "https" && url.scheme() == "http" {
+                    mixed_content += 1;
+                }
+                let text = url.to_string();
+                if seen_resources.len() < 120 && seen_resources.insert(text.clone()) {
+                    resource_urls.push(text);
+                }
             }
         }
     }
@@ -265,12 +411,37 @@ pub fn analyze_html(
     // Microdata: itemscope/itemtype/itemprop.
     let mut microdata_count = 0;
     let mut microdata_types = Vec::new();
+    let mut microdata_issues = Vec::new();
     if let Some(selector) = select("[itemscope]") {
         for element in document.select(&selector) {
             microdata_count += 1;
+            let props: BTreeSet<String> = element
+                .descendants()
+                .filter_map(|node| node.value().as_element())
+                .filter_map(|el| el.attr("itemprop"))
+                .map(|prop| {
+                    prop.rsplit(['/', '#', ':'])
+                        .next()
+                        .unwrap_or(prop)
+                        .trim()
+                        .to_string()
+                })
+                .collect();
             if let Some(itemtype) = element.value().attr("itemtype") {
                 for token in itemtype.split_whitespace() {
-                    push_schema_type(&mut microdata_types, token);
+                    if let Some(kind) = normalize_schema_type(token) {
+                        push_unique_type(&mut microdata_types, &kind);
+                        let missing = missing_fields_for_kind(&kind, &|fields| {
+                            fields.iter().any(|field| props.contains(*field))
+                        });
+                        if !missing.is_empty() {
+                            let issue =
+                                format!("{} (microdata): нет полей {}", kind, missing.join(", "));
+                            if microdata_issues.len() < 20 && !microdata_issues.contains(&issue) {
+                                microdata_issues.push(issue);
+                            }
+                        }
+                    }
                 }
             }
         }
@@ -291,6 +462,7 @@ pub fn analyze_html(
     // RDFa: typeof (обычно вместе с vocab="https://schema.org/").
     let mut rdfa_count = 0;
     let mut rdfa_types = Vec::new();
+    let mut rdfa_issues = Vec::new();
     if let Some(selector) = select("[typeof]") {
         for element in document.select(&selector) {
             let Some(typeof_attr) = element.value().attr("typeof") else {
@@ -301,8 +473,31 @@ pub fn analyze_html(
                 continue;
             }
             rdfa_count += 1;
+            let props: BTreeSet<String> = element
+                .descendants()
+                .filter_map(|node| node.value().as_element())
+                .filter_map(|el| el.attr("property"))
+                .map(|prop| {
+                    prop.rsplit(['/', '#', ':'])
+                        .next()
+                        .unwrap_or(prop)
+                        .trim()
+                        .to_string()
+                })
+                .collect();
             for token in tokens {
-                push_schema_type(&mut rdfa_types, token);
+                if let Some(kind) = normalize_schema_type(token) {
+                    push_unique_type(&mut rdfa_types, &kind);
+                    let missing = missing_fields_for_kind(&kind, &|fields| {
+                        fields.iter().any(|field| props.contains(*field))
+                    });
+                    if !missing.is_empty() {
+                        let issue = format!("{} (RDFa): нет полей {}", kind, missing.join(", "));
+                        if rdfa_issues.len() < 20 && !rdfa_issues.contains(&issue) {
+                            rdfa_issues.push(issue);
+                        }
+                    }
+                }
             }
         }
     }
@@ -375,22 +570,33 @@ pub fn analyze_html(
         size_bytes: html.len(),
         content_type: "text/html".into(),
         title,
+        title_count,
         meta_description,
+        description_count,
         meta_robots,
         x_robots_tag: None,
         canonical,
+        canonical_count,
         lang,
         viewport,
         h1_count: h1.len(),
         h1,
         h2_count,
+        heading_order_issues,
+        empty_headings,
         word_count,
         text_len,
         text_sample,
         images_total,
         images_no_alt,
+        images_without_dimensions,
+        images_legacy_format,
+        mixed_content,
+        resource_urls,
         internal_links,
         external_links,
+        internal_nofollow,
+        empty_anchors,
         has_og,
         has_twitter,
         jsonld_count,
@@ -399,10 +605,14 @@ pub fn analyze_html(
         jsonld_issues,
         microdata_count,
         microdata_types,
+        microdata_issues,
         rdfa_count,
         rdfa_types,
+        rdfa_issues,
         structured_data_types,
         structured_data_formats,
+        initial_status: 0,
+        redirects: Vec::new(),
         hreflang,
         has_analytics,
         js_heavy,
@@ -442,168 +652,7 @@ fn collect_jsonld_issues(value: &Value, out: &mut Vec<String>) {
         }
         Value::Object(map) => {
             for kind in object_types(map) {
-                let missing: Vec<&str> = match kind.as_str() {
-                    "Product" => {
-                        let mut fields = Vec::new();
-                        if !has_any_field(map, &["name"]) {
-                            fields.push("name");
-                        }
-                        if !has_any_field(map, &["offers", "review", "aggregateRating"]) {
-                            fields.push("offers/review/aggregateRating");
-                        }
-                        fields
-                    }
-                    "Offer" => {
-                        let mut fields = Vec::new();
-                        if !has_any_field(map, &["price", "priceSpecification"]) {
-                            fields.push("price");
-                        }
-                        if !has_any_field(map, &["priceCurrency"]) {
-                            fields.push("priceCurrency");
-                        }
-                        fields
-                    }
-                    "AggregateOffer" => {
-                        let mut fields = Vec::new();
-                        if !has_any_field(map, &["lowPrice"]) {
-                            fields.push("lowPrice");
-                        }
-                        if !has_any_field(map, &["priceCurrency"]) {
-                            fields.push("priceCurrency");
-                        }
-                        fields
-                    }
-                    "Article" | "BlogPosting" | "NewsArticle" => {
-                        let mut fields = Vec::new();
-                        if !has_any_field(map, &["headline", "name"]) {
-                            fields.push("headline");
-                        }
-                        if !has_any_field(map, &["datePublished"]) {
-                            fields.push("datePublished");
-                        }
-                        if !has_any_field(map, &["author"]) {
-                            fields.push("author");
-                        }
-                        fields
-                    }
-                    "Organization" | "Person" | "Service" | "Course" => {
-                        if has_any_field(map, &["name"]) {
-                            Vec::new()
-                        } else {
-                            vec!["name"]
-                        }
-                    }
-                    "LocalBusiness" => {
-                        let mut fields = Vec::new();
-                        if !has_any_field(map, &["name"]) {
-                            fields.push("name");
-                        }
-                        if !has_any_field(map, &["address"]) {
-                            fields.push("address");
-                        }
-                        fields
-                    }
-                    "BreadcrumbList" | "ItemList" => {
-                        if has_any_field(map, &["itemListElement"]) {
-                            Vec::new()
-                        } else {
-                            vec!["itemListElement"]
-                        }
-                    }
-                    "FAQPage" => {
-                        if has_any_field(map, &["mainEntity"]) {
-                            Vec::new()
-                        } else {
-                            vec!["mainEntity"]
-                        }
-                    }
-                    "Event" => {
-                        let mut fields = Vec::new();
-                        if !has_any_field(map, &["name"]) {
-                            fields.push("name");
-                        }
-                        if !has_any_field(map, &["startDate"]) {
-                            fields.push("startDate");
-                        }
-                        if !has_any_field(map, &["location"]) {
-                            fields.push("location");
-                        }
-                        fields
-                    }
-                    "Recipe" => {
-                        let mut fields = Vec::new();
-                        for (label, names) in [
-                            ("name", &["name"][..]),
-                            ("image", &["image"][..]),
-                            ("recipeIngredient", &["recipeIngredient"][..]),
-                            ("recipeInstructions", &["recipeInstructions"][..]),
-                        ] {
-                            if !has_any_field(map, names) {
-                                fields.push(label);
-                            }
-                        }
-                        fields
-                    }
-                    "WebSite" => {
-                        let mut fields = Vec::new();
-                        if !has_any_field(map, &["name"]) {
-                            fields.push("name");
-                        }
-                        if !has_any_field(map, &["url"]) {
-                            fields.push("url");
-                        }
-                        fields
-                    }
-                    "VideoObject" => {
-                        let mut fields = Vec::new();
-                        for (label, names) in [
-                            ("name", &["name"][..]),
-                            ("description", &["description"][..]),
-                            ("thumbnailUrl", &["thumbnailUrl"][..]),
-                            ("uploadDate", &["uploadDate"][..]),
-                        ] {
-                            if !has_any_field(map, names) {
-                                fields.push(label);
-                            }
-                        }
-                        fields
-                    }
-                    "Review" => {
-                        let mut fields = Vec::new();
-                        if !has_any_field(map, &["itemReviewed"]) {
-                            fields.push("itemReviewed");
-                        }
-                        if !has_any_field(map, &["reviewRating", "author"]) {
-                            fields.push("reviewRating/author");
-                        }
-                        fields
-                    }
-                    "HowTo" => {
-                        let mut fields = Vec::new();
-                        if !has_any_field(map, &["name"]) {
-                            fields.push("name");
-                        }
-                        if !has_any_field(map, &["step"]) {
-                            fields.push("step");
-                        }
-                        fields
-                    }
-                    "JobPosting" => {
-                        let mut fields = Vec::new();
-                        for (label, names) in [
-                            ("title", &["title"][..]),
-                            ("description", &["description"][..]),
-                            ("datePosted", &["datePosted"][..]),
-                            ("hiringOrganization", &["hiringOrganization"][..]),
-                        ] {
-                            if !has_any_field(map, names) {
-                                fields.push(label);
-                            }
-                        }
-                        fields
-                    }
-                    _ => Vec::new(),
-                };
+                let missing = missing_fields_for_kind(&kind, &|fields| has_any_field(map, fields));
                 if !missing.is_empty() {
                     let issue = format!("{}: нет полей {}", kind, missing.join(", "));
                     if out.len() < 20 && !out.contains(&issue) {
@@ -627,6 +676,172 @@ fn collect_jsonld_issues(value: &Value, out: &mut Vec<String>) {
     }
 }
 
+/// Общий список обязательных/рекомендованных полей для JSON-LD, Microdata и RDFa.
+fn missing_fields_for_kind(kind: &str, has: &dyn Fn(&[&str]) -> bool) -> Vec<&'static str> {
+    match kind {
+        "Product" => {
+            let mut fields = Vec::new();
+            if !has(&["name"]) {
+                fields.push("name");
+            }
+            if !has(&["offers", "review", "aggregateRating"]) {
+                fields.push("offers/review/aggregateRating");
+            }
+            fields
+        }
+        "Offer" => {
+            let mut fields = Vec::new();
+            if !has(&["price", "priceSpecification"]) {
+                fields.push("price");
+            }
+            if !has(&["priceCurrency"]) {
+                fields.push("priceCurrency");
+            }
+            fields
+        }
+        "AggregateOffer" => {
+            let mut fields = Vec::new();
+            if !has(&["lowPrice"]) {
+                fields.push("lowPrice");
+            }
+            if !has(&["priceCurrency"]) {
+                fields.push("priceCurrency");
+            }
+            fields
+        }
+        "Article" | "BlogPosting" | "NewsArticle" => {
+            let mut fields = Vec::new();
+            if !has(&["headline", "name"]) {
+                fields.push("headline");
+            }
+            if !has(&["datePublished"]) {
+                fields.push("datePublished");
+            }
+            if !has(&["author"]) {
+                fields.push("author");
+            }
+            fields
+        }
+        "Organization" | "Person" | "Service" | "Course" => {
+            if has(&["name"]) {
+                Vec::new()
+            } else {
+                vec!["name"]
+            }
+        }
+        "LocalBusiness" => {
+            let mut fields = Vec::new();
+            if !has(&["name"]) {
+                fields.push("name");
+            }
+            if !has(&["address"]) {
+                fields.push("address");
+            }
+            fields
+        }
+        "BreadcrumbList" | "ItemList" => {
+            if has(&["itemListElement"]) {
+                Vec::new()
+            } else {
+                vec!["itemListElement"]
+            }
+        }
+        "FAQPage" => {
+            if has(&["mainEntity"]) {
+                Vec::new()
+            } else {
+                vec!["mainEntity"]
+            }
+        }
+        "Event" => {
+            let mut fields = Vec::new();
+            if !has(&["name"]) {
+                fields.push("name");
+            }
+            if !has(&["startDate"]) {
+                fields.push("startDate");
+            }
+            if !has(&["location"]) {
+                fields.push("location");
+            }
+            fields
+        }
+        "Recipe" => {
+            let mut fields = Vec::new();
+            for (label, names) in [
+                ("name", &["name"][..]),
+                ("image", &["image"][..]),
+                ("recipeIngredient", &["recipeIngredient"][..]),
+                ("recipeInstructions", &["recipeInstructions"][..]),
+            ] {
+                if !has(names) {
+                    fields.push(label);
+                }
+            }
+            fields
+        }
+        "WebSite" => {
+            let mut fields = Vec::new();
+            if !has(&["name"]) {
+                fields.push("name");
+            }
+            if !has(&["url"]) {
+                fields.push("url");
+            }
+            fields
+        }
+        "VideoObject" => {
+            let mut fields = Vec::new();
+            for (label, names) in [
+                ("name", &["name"][..]),
+                ("description", &["description"][..]),
+                ("thumbnailUrl", &["thumbnailUrl"][..]),
+                ("uploadDate", &["uploadDate"][..]),
+            ] {
+                if !has(names) {
+                    fields.push(label);
+                }
+            }
+            fields
+        }
+        "Review" => {
+            let mut fields = Vec::new();
+            if !has(&["itemReviewed"]) {
+                fields.push("itemReviewed");
+            }
+            if !has(&["reviewRating", "author"]) {
+                fields.push("reviewRating/author");
+            }
+            fields
+        }
+        "HowTo" => {
+            let mut fields = Vec::new();
+            if !has(&["name"]) {
+                fields.push("name");
+            }
+            if !has(&["step"]) {
+                fields.push("step");
+            }
+            fields
+        }
+        "JobPosting" => {
+            let mut fields = Vec::new();
+            for (label, names) in [
+                ("title", &["title"][..]),
+                ("description", &["description"][..]),
+                ("datePosted", &["datePosted"][..]),
+                ("hiringOrganization", &["hiringOrganization"][..]),
+            ] {
+                if !has(names) {
+                    fields.push(label);
+                }
+            }
+            fields
+        }
+        _ => Vec::new(),
+    }
+}
+
 fn valid_hreflang_code(value: &str) -> bool {
     let value = value.trim();
     if value.eq_ignore_ascii_case("x-default") {
@@ -642,6 +857,20 @@ fn valid_hreflang_code(value: &str) -> bool {
     parts.all(|part| {
         !part.is_empty() && part.len() <= 8 && part.chars().all(|ch| ch.is_ascii_alphanumeric())
     })
+}
+
+pub fn content_type_from_headers(headers: &[(String, String)]) -> String {
+    headers
+        .iter()
+        .find(|(key, _)| key.eq_ignore_ascii_case("content-type"))
+        .map(|(_, value)| value.split(';').next().unwrap_or("").trim().to_lowercase())
+        .filter(|value| !value.is_empty())
+        .unwrap_or_else(|| "text/html".into())
+}
+
+pub fn is_html_content_type(value: &str) -> bool {
+    let lower = value.to_lowercase();
+    lower.contains("text/html") || lower.contains("application/xhtml")
 }
 
 fn looks_like_not_found_page(page: &PageFacts) -> bool {
@@ -669,14 +898,18 @@ fn push_unique_type(out: &mut Vec<String>, kind: &str) {
 }
 
 /// Приводит https://schema.org/Article, schema:Article и Article к одному виду.
-fn push_schema_type(out: &mut Vec<String>, raw: &str) {
+fn normalize_schema_type(raw: &str) -> Option<String> {
     let token = raw.trim().trim_end_matches('/');
     if token.is_empty() {
-        return;
+        return None;
     }
     let short = token.rsplit(['/', '#', ':']).next().unwrap_or(token).trim();
-    if !short.is_empty() {
-        push_unique_type(out, short);
+    (!short.is_empty()).then(|| short.to_string())
+}
+
+fn push_schema_type(out: &mut Vec<String>, raw: &str) {
+    if let Some(kind) = normalize_schema_type(raw) {
+        push_unique_type(out, &kind);
     }
 }
 
@@ -710,6 +943,13 @@ fn collect_jsonld_types(value: &Value, out: &mut Vec<String>) {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct RobotsRule {
+    pub agents: Vec<String>,
+    pub allow: bool,
+    pub pattern: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
 pub struct RobotsReport {
     pub base_url: String,
     pub status: u16,
@@ -721,6 +961,95 @@ pub struct RobotsReport {
     pub blocked_ai: Vec<String>,
     pub issues: Vec<String>,
     pub excerpt: String,
+    #[serde(default)]
+    pub rules: Vec<RobotsRule>,
+    #[serde(default)]
+    pub crawl_delay: Option<f32>,
+}
+
+fn robots_pattern_matches(pattern: &str, target: &str) -> bool {
+    if pattern.is_empty() {
+        return false;
+    }
+    let anchored = pattern.ends_with('$');
+    let pattern = pattern.trim_end_matches('$');
+    if !pattern.contains('*') {
+        return if anchored {
+            target == pattern
+        } else {
+            target.starts_with(pattern)
+        };
+    }
+    let parts: Vec<&str> = pattern.split('*').collect();
+    let mut rest = target;
+    if let Some(first) = parts.first() {
+        if !rest.starts_with(first) {
+            return false;
+        }
+        rest = &rest[first.len()..];
+    }
+    for part in parts.iter().skip(1).take(parts.len().saturating_sub(2)) {
+        if part.is_empty() {
+            continue;
+        }
+        match rest.find(part) {
+            Some(index) => rest = &rest[index + part.len()..],
+            None => return false,
+        }
+    }
+    if let Some(last) = parts.last() {
+        if parts.len() > 1 && !last.is_empty() {
+            if anchored {
+                rest.ends_with(last) && rest.len() == last.len()
+            } else {
+                rest.contains(last)
+            }
+        } else if anchored {
+            rest.is_empty() || last.is_empty()
+        } else {
+            true
+        }
+    } else {
+        true
+    }
+}
+
+impl RobotsReport {
+    /// Разрешает ли robots.txt обход URL для указанного агента (учитывает * и длиннейшее правило).
+    pub fn is_allowed(&self, url: &Url, agent: &str) -> bool {
+        if !self.exists || self.rules.is_empty() {
+            return true;
+        }
+        let agent = agent.to_lowercase();
+        let mut target = url.path().to_string();
+        if let Some(query) = url.query() {
+            target.push('?');
+            target.push_str(query);
+        }
+        let mut best_len = 0usize;
+        let mut best_allow = true;
+        for rule in &self.rules {
+            let applies = rule
+                .agents
+                .iter()
+                .any(|item| item == "*" || item.to_lowercase() == agent);
+            if !applies || rule.pattern.is_empty() {
+                continue;
+            }
+            if robots_pattern_matches(&rule.pattern, &target) {
+                let len = rule.pattern.len();
+                if len > best_len || (len == best_len && rule.allow) {
+                    best_len = len;
+                    best_allow = rule.allow;
+                }
+            }
+        }
+        best_allow
+    }
+
+    pub fn blocked_by_robots(&self, url: &Url) -> bool {
+        !self.is_allowed(url, "SEO-S-Auditor")
+    }
 }
 
 pub fn parse_robots(base: &Url, status: u16, body: &str) -> RobotsReport {
@@ -756,11 +1085,21 @@ pub fn parse_robots(base: &Url, status: u16, body: &str) -> RobotsReport {
                 if !last_was_agent {
                     current_agents.clear();
                 }
-                current_agents.push(value.to_string());
+                if !value.is_empty() {
+                    current_agents.push(value.to_string());
+                }
                 last_was_agent = true;
             }
             "disallow" | "allow" => {
                 last_was_agent = false;
+                let allow = key == "allow";
+                if !value.is_empty() {
+                    report.rules.push(RobotsRule {
+                        agents: current_agents.clone(),
+                        allow,
+                        pattern: value.to_string(),
+                    });
+                }
                 if value == "/" && key == "disallow" {
                     if current_agents.iter().any(|agent| agent == "*") {
                         report.issues.push(
@@ -771,6 +1110,12 @@ pub fn parse_robots(base: &Url, status: u16, body: &str) -> RobotsReport {
                     for agent in &current_agents {
                         if AI_CRAWLERS.iter().any(|ai| ai.eq_ignore_ascii_case(agent)) {
                             report.blocked_ai.push(agent.clone());
+                        }
+                        let lower = agent.to_lowercase();
+                        if matches!(lower.as_str(), "googlebot" | "yandexbot" | "bingbot") {
+                            report.issues.push(format!(
+                                "robots.txt запрещает обход всего сайта для {agent}"
+                            ));
                         }
                     }
                 }
@@ -788,6 +1133,9 @@ pub fn parse_robots(base: &Url, status: u16, body: &str) -> RobotsReport {
                 }
             }
             "crawl-delay" => {
+                if let Ok(delay) = value.parse::<f32>() {
+                    report.crawl_delay = Some(delay.clamp(0.0, 5.0));
+                }
                 report.fixed.push(format!("Crawl-delay: {value}"));
             }
             "clean-param" => {
@@ -808,6 +1156,8 @@ pub fn parse_robots(base: &Url, status: u16, body: &str) -> RobotsReport {
         report.blocked_ai.sort();
         report.blocked_ai.dedup();
     }
+    report.issues.sort();
+    report.issues.dedup();
     report
 }
 
@@ -821,10 +1171,23 @@ pub struct SitemapReport {
     pub sitemaps_checked: usize,
     pub issues: Vec<String>,
     pub lastmod_count: usize,
+    #[serde(default)]
+    pub truncated: bool,
 }
 
 async fn fetch_sitemap_doc(url: &str) -> Result<(u16, String), AppError> {
-    let (result, _) = crate::net::fetch_html(url, 20, 8 * 1024 * 1024).await?;
+    let (result, _) = crate::net::fetch_html(url, 20, 16 * 1024 * 1024).await?;
+    if result.body.len() >= 2 && result.body[0] == 0x1f && result.body[1] == 0x8b {
+        let mut decoder = flate2::read::GzDecoder::new(result.body.as_slice());
+        let mut decoded = String::new();
+        use std::io::Read;
+        decoder
+            .by_ref()
+            .take(16 * 1024 * 1024)
+            .read_to_string(&mut decoded)
+            .map_err(|e| AppError::Http(format!("sitemap gzip: {e}")))?;
+        return Ok((result.status, decoded));
+    }
     Ok((result.status, result.text_lossy()))
 }
 
@@ -835,7 +1198,8 @@ async fn collect_sitemap(
     depth: usize,
     visited: &mut BTreeSet<String>,
 ) {
-    if depth > 2 || report.sitemaps_checked >= 20 || !visited.insert(url.to_string()) {
+    if depth > 4 || report.sitemaps_checked >= 100 || !visited.insert(url.to_string()) {
+        report.truncated = true;
         return;
     }
     report.sitemaps_checked += 1;
@@ -933,8 +1297,10 @@ async fn collect_sitemap(
 pub async fn check_sitemaps(base: &Url, robots: &RobotsReport) -> SitemapReport {
     let mut candidates: Vec<String> = robots.sitemaps.clone();
     if candidates.is_empty() {
-        if let Ok(url) = base.join("/sitemap.xml") {
-            candidates.push(url.to_string());
+        for path in ["/sitemap.xml", "/sitemap_index.xml"] {
+            if let Ok(url) = base.join(path) {
+                candidates.push(url.to_string());
+            }
         }
     }
     let mut report = SitemapReport {
@@ -947,6 +1313,11 @@ pub async fn check_sitemaps(base: &Url, robots: &RobotsReport) -> SitemapReport 
         future.await;
     }
     report.found = report.sitemaps_checked > 0 && !report.urls.is_empty();
+    if report.truncated {
+        report
+            .issues
+            .push("sitemap обрезан: проверено не более 100 файлов и глубины 4".into());
+    }
     if report.urls.is_empty() && report.issues.is_empty() {
         report.issues.push("sitemap не найден или пуст".into());
     }
@@ -1237,13 +1608,19 @@ fn push_site_findings(
                 Some(&page.url),
             );
         }
+        if !is_html_content_type(&page.content_type) {
+            continue;
+        }
         let meta_robots = format!(
             "{} {}",
             page.meta_robots.as_deref().unwrap_or(""),
             page.x_robots_tag.as_deref().unwrap_or("")
         )
         .to_lowercase();
-        if meta_robots.contains("noindex") {
+        let noindex = meta_robots
+            .split(|ch: char| ch == ',' || ch.is_whitespace())
+            .any(|token| token == "noindex" || token == "none");
+        if noindex {
             add_page_issue(
                 &mut groups,
                 "meta_noindex",
@@ -1295,6 +1672,22 @@ fn push_site_findings(
                 &page.template,
                 &page.template,
                 "description отсутствует".into(),
+                Some(&page.url),
+            );
+        }
+        if page.description_count > 1 {
+            add_page_issue(
+                &mut groups,
+                "meta_multiple_description",
+                "meta",
+                "Несколько meta description",
+                "На странице несколько тегов description — поисковик может выбрать не тот или проигнорировать оба.",
+                "Оставить один уникальный meta description.",
+                "important",
+                &["programmer", "copywriter"],
+                &page.template,
+                &page.template,
+                format!("тегов description: {}", page.description_count),
                 Some(&page.url),
             );
         }
@@ -1400,6 +1793,64 @@ fn push_site_findings(
                 }
             }
         }
+        if page.canonical_count > 1 {
+            add_page_issue(
+                &mut groups,
+                "canonical_multiple",
+                "canonical",
+                "Несколько canonical на странице",
+                "На странице несколько rel=canonical — поисковик может проигнорировать оба или выбрать непредсказуемый.",
+                "Оставить один корректный canonical на каждую страницу.",
+                "important",
+                &["programmer"],
+                &page.template,
+                &page.template,
+                format!("тегов canonical: {}", page.canonical_count),
+                Some(&page.url),
+            );
+        }
+        if let Some(raw_canonical) = page.canonical.as_deref() {
+            let base_url = Url::parse(&page.final_url)
+                .or_else(|_| Url::parse(&page.url))
+                .unwrap_or_else(|_| base.clone());
+            if let (Some(self_url), Some(canonical_url)) = (
+                normalize_url(&base_url, base_url.as_str()),
+                normalize_url(&base_url, raw_canonical.trim()),
+            ) {
+                if canonical_url.to_string() != self_url.to_string() {
+                    add_page_issue(
+                        &mut groups,
+                        "canonical_not_self",
+                        "canonical",
+                        "Canonical ведёт на другой URL этого сайта",
+                        "Canonical указывает не на саму страницу, а на другой URL сайта. Если это не осознанная склейка дублей, страница может выпасть из индекса.",
+                        "Проверить, что canonical ведёт на саму страницу; для склейки дублей убедиться, что целевой URL открывается и индексируется.",
+                        "important",
+                        &["programmer"],
+                        &page.template,
+                        &page.template,
+                        format!("canonical «{}» вместо «{}»", raw_canonical.trim(), self_url),
+                        Some(&page.url),
+                    );
+                }
+            }
+            if noindex {
+                add_page_issue(
+                    &mut groups,
+                    "noindex_canonical_conflict",
+                    "indexing",
+                    "Одновременно noindex и canonical",
+                    "Страница закрыта от индексации через noindex и одновременно указывает canonical — сигналы противоречат друг другу.",
+                    "Оставить один механизм: либо noindex для служебной страницы, либо canonical для склейки дублей.",
+                    "nice_to_have",
+                    &["programmer"],
+                    &page.template,
+                    &page.template,
+                    "noindex + canonical".into(),
+                    Some(&page.url),
+                );
+            }
+        }
         if page.h1_count == 0 {
             add_page_issue(
                 &mut groups,
@@ -1463,6 +1914,187 @@ fn push_site_findings(
                 Some(&page.url),
             );
         }
+        if page.heading_order_issues > 0 {
+            add_page_issue(
+                &mut groups,
+                "heading_hierarchy",
+                "content",
+                "Нарушена иерархия заголовков",
+                "В структуре заголовков пропущены уровни (например, H1 → H3) — это затрудняет понимание структуры страницы.",
+                "Выстроить заголовки по порядку H1 → H2 → H3 без пропуска уровней.",
+                "nice_to_have",
+                &["copywriter"],
+                &page.template,
+                &page.template,
+                format!("пропусков уровней: {}", page.heading_order_issues),
+                Some(&page.url),
+            );
+        }
+        if page.empty_headings > 0 {
+            add_page_issue(
+                &mut groups,
+                "heading_empty",
+                "content",
+                "Пустые заголовки",
+                "На странице есть заголовки без текста — это шум в структуре и доступности.",
+                "Удалить пустые H1–H6 или заполнить их осмысленным текстом.",
+                "nice_to_have",
+                &["programmer", "copywriter"],
+                &page.template,
+                &page.template,
+                format!("пустых заголовков: {}", page.empty_headings),
+                Some(&page.url),
+            );
+        }
+        if page.status < 400
+            && page.word_count >= 50
+            && page.size_bytes > 0
+            && page.text_len * 100 / page.size_bytes < 3
+        {
+            add_page_issue(
+                &mut groups,
+                "low_text_ratio",
+                "content",
+                "Мало текста относительно HTML",
+                "Видимого текста очень мало по сравнению с размером HTML-кода — странице может не хватать содержательного контента.",
+                "Проверить, что основной текст есть в серверном HTML, и дополнить страницу полезным контентом.",
+                "nice_to_have",
+                &["copywriter", "programmer"],
+                &page.template,
+                &page.template,
+                format!("текст {} из {} байт HTML", page.text_len, page.size_bytes),
+                Some(&page.url),
+            );
+        }
+        if page.images_without_dimensions > 0 {
+            add_page_issue(
+                &mut groups,
+                "image_dimensions",
+                "images",
+                "Картинки без width/height",
+                "У части изображений не указаны размеры — при загрузке возможны сдвиги вёрстки и рост CLS.",
+                "Указывать width и height (или aspect-ratio) для контентных изображений.",
+                "nice_to_have",
+                &["programmer"],
+                &page.template,
+                &page.template,
+                format!("{} из {} без размеров", page.images_without_dimensions, page.images_total),
+                Some(&page.url),
+            );
+        }
+        if page.mixed_content > 0 {
+            add_page_issue(
+                &mut groups,
+                "mixed_content",
+                "security",
+                "Mixed content: ресурсы по HTTP на HTTPS-странице",
+                "На HTTPS-странице есть ресурсы, загружаемые по HTTP — браузер может их блокировать, а поисковик терять контент.",
+                "Перевести все ресурсы страницы (скрипты, стили, картинки, iframe) на HTTPS.",
+                "important",
+                &["programmer"],
+                &page.template,
+                &page.template,
+                format!("HTTP-ресурсов: {}", page.mixed_content),
+                Some(&page.url),
+            );
+        }
+        if page.internal_nofollow > 0 {
+            add_page_issue(
+                &mut groups,
+                "internal_nofollow",
+                "links",
+                "Внутренние ссылки с nofollow",
+                "Часть внутренних ссылок закрыта rel=nofollow — закрывается передача веса и обход по важным разделам.",
+                "Убрать nofollow с внутренних ссылок, если по ним должны ходить поисковики.",
+                "nice_to_have",
+                &["programmer", "content_manager"],
+                &page.template,
+                &page.template,
+                format!("nofollow-ссылок: {}", page.internal_nofollow),
+                Some(&page.url),
+            );
+        }
+        if page.empty_anchors > 0 {
+            add_page_issue(
+                &mut groups,
+                "empty_anchors",
+                "links",
+                "Пустые анкоры ссылок",
+                "У части ссылок нет текста, alt или aria-label — непонятно, куда ведёт ссылка.",
+                "Добавить осмысленный текст или aria-label ссылкам (для иконочных ссылок — alt).",
+                "nice_to_have",
+                &["copywriter", "programmer"],
+                &page.template,
+                &page.template,
+                format!("пустых ссылок: {}", page.empty_anchors),
+                Some(&page.url),
+            );
+        }
+        if !page.redirects.is_empty() {
+            let base_url = Url::parse(&page.final_url)
+                .or_else(|_| Url::parse(&page.url))
+                .unwrap_or_else(|_| base.clone());
+            let requested = Url::parse(&page.url).ok();
+            let changed = match (&requested, normalize_url(&base_url, &page.url)) {
+                (Some(raw), Some(norm)) => {
+                    let final_norm = normalize_url(&base_url, &page.final_url);
+                    final_norm
+                        .map(|target| target.to_string() != norm.to_string())
+                        .unwrap_or(false)
+                        || raw.host_str()
+                            != Url::parse(&page.final_url)
+                                .ok()
+                                .and_then(|u| u.host_str().map(str::to_string))
+                                .as_deref()
+                }
+                _ => true,
+            };
+            if changed {
+                let chain: Vec<String> = page
+                    .redirects
+                    .iter()
+                    .map(|hop| {
+                        let temp = matches!(hop.status, 302 | 303 | 307);
+                        format!(
+                            "{} {}{}",
+                            hop.status,
+                            hop.location,
+                            if temp { " (временный)" } else { "" }
+                        )
+                    })
+                    .collect();
+                add_page_issue(
+                    &mut groups,
+                    "page_redirects",
+                    "redirect",
+                    "URL отдают редиректы",
+                    "Часть проверенных URL редиректят на другой адрес — тратится краулинговый бюджет, а временные редиректы могут не склеить URL.",
+                    "Заменить внутренние ссылки и адреса в sitemap на конечные URL; постоянные перемещения делать через 301/308.",
+                    "important",
+                    &["programmer"],
+                    &page.template,
+                    &page.template,
+                    format!("{} → {} ({})", page.url, page.final_url, chain.join(" → ")),
+                    Some(&page.url),
+                );
+            }
+        }
+        if page.redirects.len() > 1 {
+            add_page_issue(
+                &mut groups,
+                "redirect_chain",
+                "redirect",
+                "Длинные цепочки редиректов",
+                "Страница проходит несколько редиректов подряд — это замедляет загрузку и ухудшает обход.",
+                "Сократить цепочку до одного 301-редиректа на конечный URL.",
+                "important",
+                &["programmer"],
+                &page.template,
+                &page.template,
+                format!("редиректов: {}", page.redirects.len()),
+                Some(&page.url),
+            );
+        }
         if page.jsonld_invalid > 0 {
             add_page_issue(
                 &mut groups,
@@ -1479,19 +2111,26 @@ fn push_site_findings(
                 Some(&page.url),
             );
         }
-        if !page.jsonld_issues.is_empty() {
+        let schema_issues: Vec<String> = page
+            .jsonld_issues
+            .iter()
+            .chain(page.microdata_issues.iter())
+            .chain(page.rdfa_issues.iter())
+            .cloned()
+            .collect();
+        if !schema_issues.is_empty() {
             add_page_issue(
                 &mut groups,
                 "schema_incomplete",
                 "schema",
-                "Неполная JSON-LD разметка",
-                "В JSON-LD не хватает обязательных или рекомендованных полей — разметка может не дать расширенный сниппет.",
-                "Дополнить JSON-LD обязательными и рекомендованными полями типа; проверять в Rich Results Test / валидаторе Яндекса.",
+                "Неполная структурированная разметка",
+                "В структурированной разметке (JSON-LD, Microdata или RDFa) не хватает обязательных или рекомендованных полей — разметка может не дать расширенный сниппет.",
+                "Дополнить существующую разметку недостающими полями типа; проверять в Rich Results Test / валидаторе Яндекса.",
                 "important",
                 &["programmer"],
                 &page.template,
                 &page.template,
-                page.jsonld_issues.join("; "),
+                schema_issues.join("; "),
                 Some(&page.url),
             );
         }
@@ -1600,6 +2239,22 @@ fn push_site_findings(
             }
         }
         if page.status < 400 {
+            if page.title_count > 1 {
+                add_page_issue(
+                    &mut groups,
+                    "meta_multiple_title",
+                    "meta",
+                    "Несколько тегов title",
+                    "На странице несколько <title> — поисковик возьмёт первый попавшийся, а сниппет может оказаться не тем.",
+                    "Оставить один <title> на страницу.",
+                    "important",
+                    &["programmer"],
+                    &page.template,
+                    &page.template,
+                    format!("тегов title: {}", page.title_count),
+                    Some(&page.url),
+                );
+            }
             let title_len = page.title.as_deref().unwrap_or("").chars().count();
             if title_len > 0 && !(15..=70).contains(&title_len) {
                 add_page_issue(
@@ -1728,7 +2383,21 @@ const DETERMINISTIC_CHECKS: &[&str] = &[
     "canonical_invalid",
     "canonical_foreign",
     "canonical_relative",
+    "canonical_multiple",
+    "canonical_not_self",
+    "noindex_canonical_conflict",
     "h1_missing",
+    "heading_hierarchy",
+    "heading_empty",
+    "low_text_ratio",
+    "image_dimensions",
+    "mixed_content",
+    "internal_nofollow",
+    "empty_anchors",
+    "page_redirects",
+    "redirect_chain",
+    "meta_multiple_title",
+    "meta_multiple_description",
     "h1_multiple",
     "thin_content",
     "image_no_alt",
@@ -1750,6 +2419,21 @@ const DETERMINISTIC_CHECKS: &[&str] = &[
     "hreflang_broken",
     "lighthouse_performance",
     "lighthouse_seo",
+    "lighthouse_console_errors",
+    "lighthouse_accessibility",
+    "lighthouse_best_practices",
+    "canonical_broken",
+    "canonical_redirect",
+    "canonical_noindex",
+    "sitemap_url_error",
+    "sitemap_url_redirect",
+    "sitemap_url_noindex",
+    "broken_resources",
+    "broken_external_links",
+    "links_redirect",
+    "orphan_pages",
+    "security_headers",
+    "robots_blocked_urls",
 ];
 
 pub fn is_deterministic_check(check_id: &str) -> bool {
@@ -1937,6 +2621,84 @@ mod tests {
                 "BreadcrumbList".to_string()
             ]
         );
+    }
+
+    #[test]
+    fn robots_respects_allow_disallow_and_names_bots() {
+        let body = "User-agent: *\nAllow: /catalog/\nDisallow: /catalog/private\nDisallow: /admin\n\nUser-agent: YandexBot\nDisallow: /\n";
+        let report = parse_robots(&base(), 200, body);
+        let admin = Url::parse("https://example.com/admin").unwrap();
+        let private = Url::parse("https://example.com/catalog/private/x").unwrap();
+        let item = Url::parse("https://example.com/catalog/item").unwrap();
+        assert!(report.blocked_by_robots(&admin));
+        assert!(report.blocked_by_robots(&private));
+        assert!(!report.blocked_by_robots(&item));
+        assert!(report
+            .issues
+            .iter()
+            .any(|issue| issue.contains("YandexBot")));
+    }
+
+    #[test]
+    fn findings_cover_redirects_canonical_mixed_content_and_multiple_meta() {
+        let html = r#"<html lang="ru"><head>
+            <title>Первый заголовок страницы</title><title>Второй заголовок</title>
+            <meta name="description" content="Описание страницы достаточной длины для проверки нескольких тегов description на странице.">
+            <meta name="description" content="Второе описание">
+            <meta name="viewport" content="width=device-width">
+            <link rel="canonical" href="https://example.com/other">
+            <link rel="canonical" href="https://example.com/page">
+        </head><body>
+            <h1>Заголовок</h1><h3>Пропущен H2</h3>
+            <img src="https://example.com/a.jpg">
+            <img src="http://example.com/b.jpg" alt="b" width="1" height="1">
+            <p>Полезный текст страницы с несколькими словами для проверки объёма и длины.</p>
+        </body></html>"#;
+        let facts = analyze_html(
+            &base(),
+            "https://example.com/page",
+            "https://example.com/page",
+            200,
+            html,
+            100,
+            false,
+        );
+        assert_eq!(facts.title_count, 2);
+        assert_eq!(facts.description_count, 2);
+        assert_eq!(facts.canonical_count, 2);
+        assert_eq!(facts.mixed_content, 1);
+        assert!(facts.heading_order_issues >= 1);
+        let robots = RobotsReport::default();
+        let sitemap = SitemapReport::default();
+        let findings = build_findings(&base(), &robots, &sitemap, &[facts]);
+        let ids: BTreeSet<&str> = findings.iter().map(|item| item.check_id.as_str()).collect();
+        assert!(ids.contains("canonical_multiple"));
+        assert!(ids.contains("canonical_not_self"));
+        assert!(ids.contains("mixed_content"));
+        assert!(ids.contains("meta_multiple_title"));
+        assert!(ids.contains("meta_multiple_description"));
+        assert!(ids.contains("heading_hierarchy"));
+        assert!(ids.contains("image_dimensions"));
+    }
+
+    #[test]
+    fn reports_incomplete_microdata_fields() {
+        let html = r#"<html lang="ru"><head><title>Статья</title><meta name="viewport" content="width=device-width"></head>
+        <body><article itemscope itemtype="https://schema.org/Article"><h1 itemprop="headline">Статья</h1>
+        <p>Текст статьи для проверки структурированной разметки и полей.</p></article></body></html>"#;
+        let facts = analyze_html(
+            &base(),
+            "https://example.com/article",
+            "https://example.com/article",
+            200,
+            html,
+            100,
+            false,
+        );
+        assert!(facts
+            .microdata_issues
+            .iter()
+            .any(|issue| issue.contains("datePublished")));
     }
 
     #[test]

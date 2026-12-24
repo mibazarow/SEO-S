@@ -49,6 +49,33 @@ type SkillItem = {
   priority: number;
 };
 
+type AuditRow = {
+  id: number;
+  session_id: number;
+  status: string;
+  started_at: string;
+  finished_at?: string | null;
+  coverage?: Record<string, unknown> | null;
+  summary?: Record<string, unknown> | null;
+  error?: string | null;
+};
+
+type FindingItem = {
+  id: number;
+  check_id: string;
+  category: string;
+  title: string;
+  description: string;
+  target: string;
+  recommendation: string;
+  priority: string;
+  assignees: string[];
+  confidence: string;
+  status: string;
+  run_status?: string | null;
+  updated_at: string;
+};
+
 type ModelInfo = { id: string; context_window?: number | null };
 
 type SelectOption = { value: string; label: string; context?: number | null };
@@ -130,6 +157,10 @@ const STATE = {
   uploading: false,
   streamText: "",
   pendingAttachments: [] as DocumentRow[],
+  findingsAudits: [] as AuditRow[],
+  findingsAuditId: null as number | null,
+  findingsItems: [] as FindingItem[],
+  findingsFilter: "all",
 };
 
 const AUDIT_STATUS_LABEL: Record<string, string> = {
@@ -473,6 +504,7 @@ function switchTab(tab: string): void {
     panel.classList.toggle("active", panel.id === `tab-${tab}`);
   });
   if (tab === "settings") void loadSettingsTab();
+  if (tab === "findings") void loadFindingsTab();
 }
 
 // --- события бэкенда ---
@@ -503,6 +535,12 @@ async function listenEvents(): Promise<void> {
     activity.textContent = `Инструмент ${event.payload.name}: ${statusLabel}${detail}`;
   });
   await listen<DonePayload>("chat-done", (event) => {
+    if (STATE.session && event.payload.session_id === STATE.session.id) {
+      void loadSessions();
+      if (document.getElementById("tab-findings")?.classList.contains("active")) {
+        void loadFindingsTab();
+      }
+    }
     if (!STATE.session || event.payload.session_id !== STATE.session.id) return;
     STATE.currentTaskId = event.payload.task_id;
     setChatBusy(false);
@@ -1289,6 +1327,165 @@ async function addSkillSubmit(event: Event): Promise<void> {
   }
 }
 
+// --- находки ---
+
+const FINDING_PRIORITY_LABEL: Record<string, string> = {
+  blocker: "Блокер",
+  important: "Важно",
+  nice_to_have: "Желательно",
+};
+
+const FINDING_STATUS_LABEL: Record<string, string> = {
+  new: "новое",
+  still_open: "осталось",
+  fixed: "исправлено",
+  regressed: "регресс",
+  not_checked: "не проверялось",
+  ignored: "исключено",
+};
+
+const ASSIGNEE_LABEL: Record<string, string> = {
+  programmer: "Программист",
+  copywriter: "Копирайтер",
+  content_manager: "Контент-менеджер",
+  marketer: "Маркетолог",
+  owner: "Владелец",
+};
+
+function findingMatchesFilter(item: FindingItem, filter: string): boolean {
+  if (filter === "fixed") return item.run_status === "fixed";
+  if (filter === "not_checked") return item.run_status === "not_checked";
+  if (filter === "open") {
+    return item.status === "open" && !["fixed", "not_checked", "ignored"].includes(item.run_status || "");
+  }
+  return true;
+}
+
+function renderFindings(): void {
+  const auditBox = el("findings-audits");
+  auditBox.replaceChildren();
+  for (const audit of STATE.findingsAudits) {
+    const button = document.createElement("button");
+    button.type = "button";
+    button.className = `chip${audit.id === STATE.findingsAuditId ? " active" : ""}`;
+    button.textContent = `#${audit.id} · ${formatDate(audit.started_at)} · ${AUDIT_STATUS_LABEL[audit.status] || audit.status}`;
+    button.addEventListener("click", () => {
+      STATE.findingsAuditId = audit.id;
+      void loadFindingsForAudit(audit.id);
+    });
+    auditBox.append(button);
+  }
+  const list = el("findings-list");
+  list.replaceChildren();
+  const items = STATE.findingsItems.filter((item) => findingMatchesFilter(item, STATE.findingsFilter));
+  if (items.length === 0) {
+    const empty = document.createElement("p");
+    empty.className = "findings-empty";
+    empty.textContent = STATE.findingsAuditId ? "По этому фильтру находок нет." : "В сессии ещё не было аудита.";
+    list.append(empty);
+    return;
+  }
+  for (const item of items) {
+    const card = document.createElement("article");
+    card.className = "finding-item";
+    const roles = item.assignees.map((role) => ASSIGNEE_LABEL[role] || role).join(", ") || "—";
+    const runLabel = item.run_status ? FINDING_STATUS_LABEL[item.run_status] || item.run_status : "";
+    card.innerHTML = `
+      <div class="finding-item-head">
+        <h3>${escapeHtml(item.title)}</h3>
+        <span class="badge">${escapeHtml(FINDING_PRIORITY_LABEL[item.priority] || item.priority)}</span>
+      </div>
+      <div class="finding-item-meta">
+        <span>${escapeHtml(item.category)}</span>
+        <span>· ${escapeHtml(item.target)}</span>
+        <span>· Кому: ${escapeHtml(roles)}</span>
+        ${runLabel ? `<span>· ${escapeHtml(runLabel)}</span>` : ""}
+      </div>
+      <p>${escapeHtml(item.description)}</p>
+      <p><strong>Рекомендация:</strong> ${escapeHtml(item.recommendation)}</p>
+    `;
+    const actions = document.createElement("div");
+    actions.className = "finding-item-actions";
+    const statusButton = (label: string, status: string) => {
+      const button = document.createElement("button");
+      button.type = "button";
+      button.className = "btn secondary small";
+      button.textContent = label;
+      button.addEventListener("click", async () => {
+        try {
+          await invoke("finding_set_status", { id: item.id, status });
+          await loadSessions();
+          if (STATE.findingsAuditId) await loadFindingsForAudit(STATE.findingsAuditId);
+        } catch (error) {
+          toast(errorText(error), "error");
+        }
+      });
+      return button;
+    };
+    if (item.status === "open") {
+      actions.append(statusButton("Исправлено", "fixed"), statusButton("Исключить", "ignored"));
+    } else {
+      actions.append(statusButton("Вернуть в работу", "open"));
+    }
+    card.append(actions);
+    list.append(card);
+  }
+}
+
+async function loadFindingsForAudit(auditId: number): Promise<void> {
+  if (!STATE.session) return;
+  STATE.findingsAuditId = auditId;
+  try {
+    STATE.findingsItems = await invoke<FindingItem[]>("audit_findings", {
+      sessionId: STATE.session.id,
+      auditId,
+    });
+  } catch (error) {
+    toast(errorText(error), "error");
+    STATE.findingsItems = [];
+  }
+  renderFindings();
+}
+
+async function loadFindingsTab(): Promise<void> {
+  if (!STATE.session) return;
+  try {
+    STATE.findingsAudits = await invoke<AuditRow[]>("audits_list", { sessionId: STATE.session.id });
+  } catch (error) {
+    toast(errorText(error), "error");
+    STATE.findingsAudits = [];
+  }
+  if (!STATE.findingsAuditId || !STATE.findingsAudits.some((audit) => audit.id === STATE.findingsAuditId)) {
+    STATE.findingsAuditId = STATE.findingsAudits[0]?.id ?? null;
+  }
+  if (STATE.findingsAuditId) {
+    STATE.findingsItems = await invoke<FindingItem[]>("audit_findings", {
+      sessionId: STATE.session.id,
+      auditId: STATE.findingsAuditId,
+    }).catch(() => []);
+  } else {
+    STATE.findingsItems = [];
+  }
+  renderFindings();
+}
+
+async function exportFindings(format: "csv" | "json"): Promise<void> {
+  if (!STATE.session || !STATE.findingsAuditId) {
+    toast("Сначала выберите аудит", "error");
+    return;
+  }
+  try {
+    const result = await invoke<{ path: string; count: number }>("export_findings", {
+      sessionId: STATE.session.id,
+      auditId: STATE.findingsAuditId,
+      format,
+    });
+    toast(`Экспортировано находок: ${result.count}. Файл: ${result.path}`);
+  } catch (error) {
+    toast(errorText(error), "error");
+  }
+}
+
 // --- запуск ---
 
 function bindUi(): void {
@@ -1361,7 +1558,14 @@ function bindUi(): void {
       start.disabled = false;
     }
   });
-  document.addEventListener("keydown", (event) => {
+  document.addEventListener("click", (event) => {
+  const link = (event.target as Element | null)?.closest<HTMLAnchorElement>("a[data-external]");
+  if (!link) return;
+  event.preventDefault();
+  void invoke("open_external", { url: link.href }).catch((error) => toast(String(error)));
+});
+
+document.addEventListener("keydown", (event) => {
     const modal = el("structure-modal");
     if (modal.hidden) return;
     if (event.key === "Escape") {
@@ -1427,6 +1631,17 @@ function bindUi(): void {
   el("settings-form").addEventListener("submit", (event) => void settingsSubmit(event));
   el("set-check").addEventListener("click", () => void checkComponents());
   el("refresh-status").addEventListener("click", () => void loadWorkspaceFacts());
+  document.querySelectorAll<HTMLButtonElement>("#findings-filters .chip").forEach((button) => {
+    button.addEventListener("click", () => {
+      STATE.findingsFilter = button.dataset.filter || "all";
+      document.querySelectorAll<HTMLButtonElement>("#findings-filters .chip").forEach((chip) => {
+        chip.classList.toggle("active", chip === button);
+      });
+      renderFindings();
+    });
+  });
+  el("findings-export-csv").addEventListener("click", () => void exportFindings("csv"));
+  el("findings-export-json").addEventListener("click", () => void exportFindings("json"));
   el("skills-search").addEventListener("input", () => renderSkills());
   el("add-skill-form").addEventListener("submit", (event) => void addSkillSubmit(event));
 }

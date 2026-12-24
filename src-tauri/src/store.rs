@@ -908,6 +908,16 @@ impl Store {
         .ok_or_else(|| AppError::State(format!("документ {id} не найден")))
     }
 
+    pub fn has_final_report(&self, session_id: i64, audit_id: i64) -> Result<bool, AppError> {
+        let count: i64 = self.lock()?.query_row(
+            "SELECT COUNT(*) FROM document WHERE session_id = ?1 AND audit_id = ?2
+             AND kind = 'audit' AND format = 'pdf' AND title LIKE '%итоговый%'",
+            params![session_id, audit_id],
+            |row| row.get(0),
+        )?;
+        Ok(count > 0)
+    }
+
     pub fn list_documents(&self, session_id: i64) -> Result<Vec<DocumentRow>, AppError> {
         let conn = self.lock()?;
         let mut stmt = conn.prepare(

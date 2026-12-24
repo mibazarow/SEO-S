@@ -18,8 +18,8 @@ use crate::urls::normalize_site_input;
 use crate::workspace::Workarea;
 
 const SYSTEM_PROMPT: &str = include_str!("../prompts/system.md");
-const MAX_ROUNDS: usize = 64;
-const MAX_TOOL_CALLS: usize = 200;
+const MAX_ROUNDS: usize = 128;
+const MAX_TOOL_CALLS: usize = 400;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ChatReply {
@@ -240,6 +240,30 @@ fn build_system_prompt(
                     lh["metrics"]["cls"].as_f64().map(|v| format!("{v:.3}")).unwrap_or_else(|| "-".into()),
                     lh["metrics"]["tbt_ms"].as_f64().map(|v| format!("{v:.0}")).unwrap_or_else(|| "-".into()),
                 ));
+            }
+            if let Some(checks) = coverage.get("checks").and_then(Value::as_array) {
+                let attention: Vec<String> = checks
+                    .iter()
+                    .filter(|item| {
+                        matches!(
+                            item["status"].as_str(),
+                            Some("partial" | "not_checked" | "agent")
+                        )
+                    })
+                    .map(|item| {
+                        format!(
+                            "{} [{}]",
+                            item["label"].as_str().unwrap_or(""),
+                            item["status"].as_str().unwrap_or("")
+                        )
+                    })
+                    .collect();
+                if !attention.is_empty() {
+                    prompt.push_str(&format!(
+                        "Coverage checks that still need attention or agent work: {}.\n",
+                        attention.join("; ")
+                    ));
+                }
             }
         }
     }
@@ -568,6 +592,34 @@ pub struct ChatRuntime {
     pub app: Option<AppHandle>,
 }
 
+async fn ensure_final_pdf(
+    workarea: &Workarea,
+    store: &Arc<Store>,
+    session_id: i64,
+) -> Option<(i64, String)> {
+    let audit = store.latest_audit(session_id).ok().flatten()?;
+    if audit.status != "complete" {
+        return None;
+    }
+    if store.has_final_report(session_id, audit.id).unwrap_or(true) {
+        return None;
+    }
+    let wa = workarea.clone();
+    let st = store.clone();
+    let audit_id = audit.id;
+    let result = tokio::task::spawn_blocking(move || {
+        crate::report::generate_report(&wa, &st, session_id, audit_id, true)
+    })
+    .await;
+    match result {
+        Ok(Ok(doc)) => Some((
+            doc.id,
+            "Итоговый PDF-отчёт сформирован автоматически.".into(),
+        )),
+        _ => None,
+    }
+}
+
 async fn run_loop(
     runtime: ChatRuntime,
     session_id: i64,
@@ -660,11 +712,18 @@ async fn run_loop(
         .await?;
         let assistant = reply.message;
         if assistant.tool_calls.is_empty() {
-            let text = if assistant.content.trim().is_empty() {
+            let mut text = if assistant.content.trim().is_empty() {
                 "Готово.".to_string()
             } else {
                 assistant.content.clone()
             };
+            if let Some((doc_id, note)) = ensure_final_pdf(&workarea, &store, session_id).await {
+                pending_attachments.push(doc_id);
+                if !text.contains("PDF") {
+                    text.push_str("\n\n");
+                    text.push_str(&note);
+                }
+            }
             let saved = store.add_message(
                 session_id,
                 "assistant",
@@ -707,7 +766,10 @@ async fn run_loop(
             }
             total_calls += 1;
             if total_calls > MAX_TOOL_CALLS {
-                let text = "Достигнут лимит вызовов инструментов за задачу. Сформулирую итог по тому, что уже собрано.".to_string();
+                let text = "Достигнут лимит вызовов инструментов за задачу. Итог по тому, что уже собрано, — в приложенных документах.".to_string();
+                if let Some((doc_id, _)) = ensure_final_pdf(&workarea, &store, session_id).await {
+                    pending_attachments.push(doc_id);
+                }
                 let saved =
                     store.add_message(session_id, "assistant", &text, None, None, None, None)?;
                 attach_documents(&store, saved.id, &pending_attachments)?;
@@ -777,7 +839,11 @@ async fn run_loop(
                 ProtocolMessage::tool_result(&call.id, wrapped),
             ));
             if stop_turn {
-                let text = question_text.unwrap_or_else(|| "Уточните, пожалуйста.".into());
+                let mut text = question_text.unwrap_or_else(|| "Уточните, пожалуйста.".into());
+                if let Some((doc_id, _)) = ensure_final_pdf(&workarea, &store, session_id).await {
+                    pending_attachments.push(doc_id);
+                    text.push_str("\n\nИтоговый PDF-отчёт приложен.");
+                }
                 let saved =
                     store.add_message(session_id, "assistant", &text, None, None, None, None)?;
                 attach_documents(&store, saved.id, &pending_attachments)?;
@@ -789,7 +855,11 @@ async fn run_loop(
     }
 
     // Лимит раундов: финальный ответ без инструментов.
-    let text = "Лимит раундов исчерпан. Вот краткий итог по собранным данным; уточните, если нужно продолжить.".to_string();
+    let mut text = "Лимит раундов исчерпан. Вот краткий итог по собранным данным; уточните, если нужно продолжить.".to_string();
+    if let Some((doc_id, _)) = ensure_final_pdf(&workarea, &store, session_id).await {
+        pending_attachments.push(doc_id);
+        text.push_str("\n\nИтоговый PDF-отчёт приложен.");
+    }
     let saved = store.add_message(session_id, "assistant", &text, None, None, None, None)?;
     attach_documents(&store, saved.id, &pending_attachments)?;
     final_reply = text;

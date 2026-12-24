@@ -14,13 +14,13 @@ use serde_json::{json, Value};
 use tauri::Emitter;
 
 use crate::analyzer::{
-    analyze_html, build_findings, check_sitemaps, fetch_robots, hash_short, is_deterministic_check,
-    PageFacts,
+    analyze_html, build_findings, check_sitemaps, content_type_from_headers, fetch_robots,
+    hash_short, is_deterministic_check, is_html_content_type, PageFacts, SitemapReport,
 };
 use crate::error::AppError;
 use crate::mcp::{scrapling_fetch_once, McpManager};
-use crate::net::{fetch_html, needs_browser_profile, FetchResult};
-use crate::store::{AuditPageRow, NewFinding, Store};
+use crate::net::{fetch_html, fetch_url, needs_browser_profile, FetchResult, UaProfile};
+use crate::store::{AuditPageRow, Finding, NewFinding, Store};
 use crate::urls::{
     count_templates, in_scope, is_excluded_section, normalize_scope, normalize_site_input,
     normalize_url, same_site, sample_urls, section_of, site_host, template_of,
@@ -120,6 +120,69 @@ fn render_with_scrapling(workarea: &Workarea, mcp: &McpManager, url: &str) -> Op
     scrapling_fetch_once(mcp, workarea, url).ok()
 }
 
+pub fn analyze_fetch_result(
+    base: &Url,
+    url: &str,
+    result: &FetchResult,
+    rendered: bool,
+) -> PageFacts {
+    let content_type = content_type_from_headers(&result.headers);
+    let mut facts = if is_html_content_type(&content_type) {
+        analyze_html(
+            base,
+            url,
+            &result.final_url,
+            result.status,
+            &result.text_lossy(),
+            result.elapsed_ms,
+            rendered,
+        )
+    } else {
+        PageFacts {
+            url: url.to_string(),
+            final_url: result.final_url.clone(),
+            template: template_of(&Url::parse(url).unwrap_or_else(|_| base.clone())),
+            status: result.status,
+            elapsed_ms: result.elapsed_ms,
+            size_bytes: result.body.len(),
+            content_type: content_type.clone(),
+            rendered,
+            ..Default::default()
+        }
+    };
+    facts.content_type = content_type;
+    facts.initial_status = result.initial_status;
+    facts.redirects = result.redirects.clone();
+    facts
+}
+
+fn header_value<'a>(headers: &'a [(String, String)], name: &str) -> Option<&'a str> {
+    headers
+        .iter()
+        .find(|(key, _)| key.eq_ignore_ascii_case(name))
+        .map(|(_, value)| value.as_str())
+}
+
+fn x_robots_from_headers(headers: &[(String, String)]) -> Option<String> {
+    let values: Vec<String> = headers
+        .iter()
+        .filter(|(key, _)| key.eq_ignore_ascii_case("x-robots-tag"))
+        .map(|(_, value)| value.to_lowercase())
+        .collect();
+    (!values.is_empty()).then(|| values.join(" "))
+}
+
+fn has_noindex(facts: &PageFacts) -> bool {
+    let text = format!(
+        "{} {}",
+        facts.meta_robots.as_deref().unwrap_or(""),
+        facts.x_robots_tag.as_deref().unwrap_or("")
+    )
+    .to_lowercase();
+    text.split(|ch: char| ch == ',' || ch.is_whitespace())
+        .any(|token| token == "noindex" || token == "none")
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SectionPreview {
     pub path: String,
@@ -161,15 +224,7 @@ pub async fn preview_structure(input: &str) -> Result<SiteStructurePreview, AppE
             if result.status >= 400 {
                 warnings.push(format!("Главная страница вернула HTTP {}", result.status));
             }
-            let facts = analyze_html(
-                &site_root,
-                site_root.as_str(),
-                &result.final_url,
-                result.status,
-                &result.text_lossy(),
-                result.elapsed_ms,
-                false,
-            );
+            let facts = analyze_fetch_result(&site_root, site_root.as_str(), &result, false);
             for link in &facts.internal_links {
                 if let Ok(parsed) = Url::parse(link) {
                     if same_site(&site_root, &parsed) {
@@ -205,15 +260,7 @@ pub async fn preview_structure(input: &str) -> Result<SiteStructurePreview, AppE
             if result.status >= 400 {
                 continue;
             }
-            let facts = analyze_html(
-                &site_root,
-                url.as_str(),
-                &result.final_url,
-                result.status,
-                &result.text_lossy(),
-                result.elapsed_ms,
-                false,
-            );
+            let facts = analyze_fetch_result(&site_root, url.as_str(), &result, false);
             for link in facts.internal_links {
                 if let Ok(parsed) = Url::parse(&link) {
                     if same_site(&site_root, &parsed) {
@@ -264,12 +311,66 @@ pub async fn preview_structure(input: &str) -> Result<SiteStructurePreview, AppE
     })
 }
 
+#[derive(Default)]
+struct ExtraCheckState {
+    soft404_checked: bool,
+    broken_links_complete: bool,
+    hreflang_complete: bool,
+    canonical_complete: bool,
+    sitemap_urls_complete: bool,
+    resources_complete: bool,
+    external_links_complete: bool,
+}
+
+fn urls_equal_normalized(base: &Url, left: &str, right: &str) -> bool {
+    match (normalize_url(base, left), normalize_url(base, right)) {
+        (Some(a), Some(b)) => a == b,
+        _ => left == right,
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn finding_link(
+    check_id: &str,
+    category: &str,
+    title: &str,
+    description: String,
+    target: String,
+    evidence: Value,
+    recommendation: &str,
+    priority: &str,
+    assignees: &[&str],
+) -> NewFinding {
+    NewFinding {
+        fingerprint: format!("{check_id}:site"),
+        check_id: check_id.into(),
+        category: category.into(),
+        title: title.into(),
+        description,
+        target,
+        evidence,
+        recommendation: recommendation.into(),
+        priority: priority.into(),
+        assignees: assignees.iter().map(|role| (*role).to_string()).collect(),
+        confidence: "confirmed".into(),
+    }
+}
+
+type LinkCheckItem = (String, String, Result<(u16, String), String>);
+type CanonicalFetchItem = (String, Option<(u16, String, bool)>);
+type SitemapFetchData = Option<(u16, String, bool, Vec<String>)>;
+type SitemapFetchItem = (String, SitemapFetchData);
+
 async fn extra_network_findings(
     site_root: &Url,
     excluded: &[String],
     pages: &[PageFacts],
-) -> Vec<NewFinding> {
+    sitemap: &SitemapReport,
+    homepage_headers: Option<&[(String, String)]>,
+    homepage_final_url: Option<&str>,
+) -> (Vec<NewFinding>, ExtraCheckState) {
     let mut findings = Vec::new();
+    let mut state = ExtraCheckState::default();
 
     // Проверка soft-404: заведомо несуществующий адрес не должен отдавать 200.
     let probe_path = format!(
@@ -278,6 +379,7 @@ async fn extra_network_findings(
     );
     if let Ok(probe_url) = site_root.join(&probe_path) {
         if let Ok((res, _)) = fetch_html(probe_url.as_str(), 15, 512 * 1024).await {
+            state.soft404_checked = true;
             if res.status == 200 {
                 findings.push(NewFinding {
                     fingerprint: "status:soft_404:site".into(),
@@ -303,7 +405,7 @@ async fn extra_network_findings(
         }
     }
 
-    // Битые внутренние ссылки: проверяем ссылки, которые не попали в выборку страниц.
+    // Битые, редиректные и серверные внутренние ссылки, не попавшие в выборку.
     let checked_urls: BTreeSet<String> = pages
         .iter()
         .flat_map(|page| [page.url.clone(), page.final_url.clone()])
@@ -311,9 +413,6 @@ async fn extra_network_findings(
     let mut link_sources: BTreeMap<String, String> = BTreeMap::new();
     for page in pages {
         for link in &page.internal_links {
-            if link_sources.len() >= 30 {
-                break;
-            }
             if checked_urls.contains(link) {
                 continue;
             }
@@ -327,14 +426,16 @@ async fn extra_network_findings(
                 .or_insert_with(|| page.url.clone());
         }
     }
+    const LINK_CAP: usize = 300;
+    state.broken_links_complete = link_sources.len() <= LINK_CAP;
     if !link_sources.is_empty() {
-        let items: Vec<(String, String)> = link_sources.into_iter().collect();
-        let results: Vec<(String, String, Option<u16>)> =
+        let items: Vec<(String, String)> = link_sources.into_iter().take(LINK_CAP).collect();
+        let results: Vec<LinkCheckItem> =
             futures_util::stream::iter(items.into_iter().map(|(link, source)| async move {
                 let status = fetch_html(&link, 15, 512 * 1024)
                     .await
-                    .ok()
-                    .map(|(result, _)| result.status);
+                    .map(|(result, _)| (result.status, result.final_url))
+                    .map_err(|error| error.to_string());
                 (link, source, status)
             }))
             .buffer_unordered(6)
@@ -342,24 +443,34 @@ async fn extra_network_findings(
             .await;
         let mut broken = Vec::new();
         let mut server_errors = Vec::new();
-        for (link, source, status) in results {
-            match status {
-                Some(code) if (400..500).contains(&code) && !matches!(code, 401 | 403 | 429) => {
+        let mut redirected = Vec::new();
+        for (link, source, result) in results {
+            let Ok((code, final_url)) = result else {
+                continue;
+            };
+            match code {
+                400..=499 if !matches!(code, 401 | 403 | 429) => {
                     broken.push(json!({"url": link, "status": code, "found_on": source}));
                 }
-                Some(code) if code >= 500 => {
+                500..=599 => {
                     server_errors.push(json!({"url": link, "status": code, "found_on": source}));
+                }
+                code if code < 400 && !urls_equal_normalized(site_root, &link, &final_url) => {
+                    redirected.push(json!({
+                        "url": link,
+                        "final_url": final_url,
+                        "found_on": source
+                    }));
                 }
                 _ => {}
             }
         }
         if !broken.is_empty() {
-            findings.push(NewFinding {
-                fingerprint: "links:broken:site".into(),
-                check_id: "broken_internal_links".into(),
-                category: "links".into(),
-                title: "Битые внутренние ссылки".into(),
-                description: format!(
+            findings.push(finding_link(
+                "broken_internal_links",
+                "links",
+                "Битые внутренние ссылки",
+                format!(
                     "Найдено битых внутренних ссылок: {}. Пользователь и поисковый робот попадают на ошибку. Примеры: {}.",
                     broken.len(),
                     broken
@@ -369,35 +480,48 @@ async fn extra_network_findings(
                         .collect::<Vec<_>>()
                         .join(", ")
                 ),
-                target: site_root.to_string(),
-                evidence: json!({"count": broken.len(), "links": broken.iter().take(10).collect::<Vec<_>>()}),
-                recommendation: "Исправить или удалить ссылки на несуществующие страницы, настроить 301 на актуальные адреса, где это уместно.".into(),
-                priority: "important".into(),
-                assignees: vec!["programmer".into(), "content_manager".into()],
-                confidence: "confirmed".into(),
-            });
+                site_root.to_string(),
+                json!({"count": broken.len(), "links": broken.iter().take(10).collect::<Vec<_>>()}),
+                "Исправить или удалить ссылки на несуществующие страницы, настроить 301 на актуальные адреса, где это уместно.",
+                "important",
+                &["programmer", "content_manager"],
+            ));
         }
         if !server_errors.is_empty() {
-            findings.push(NewFinding {
-                fingerprint: "links:server_error:site".into(),
-                check_id: "internal_links_server_error".into(),
-                category: "links".into(),
-                title: "Внутренние ссылки ведут на ошибки сервера".into(),
-                description: format!(
+            findings.push(finding_link(
+                "internal_links_server_error",
+                "links",
+                "Внутренние ссылки ведут на ошибки сервера",
+                format!(
                     "Найдено внутренних ссылок с ответом 5xx: {}. Это мешает обходу и пользователям.",
                     server_errors.len()
                 ),
-                target: site_root.to_string(),
-                evidence: json!({"count": server_errors.len(), "links": server_errors.iter().take(10).collect::<Vec<_>>()}),
-                recommendation: "Проверить обработчики и логи сервера для этих URL, вернуть страницу или 301/404.".into(),
-                priority: "important".into(),
-                assignees: vec!["programmer".into()],
-                confidence: "confirmed".into(),
-            });
+                site_root.to_string(),
+                json!({"count": server_errors.len(), "links": server_errors.iter().take(10).collect::<Vec<_>>()}),
+                "Проверить обработчики и логи сервера для этих URL, вернуть страницу или 301/404.",
+                "important",
+                &["programmer"],
+            ));
+        }
+        if !redirected.is_empty() {
+            findings.push(finding_link(
+                "links_redirect",
+                "links",
+                "Внутренние ссылки ведут на редиректы",
+                format!(
+                    "Найдено внутренних ссылок с редиректом: {}. Лучше сразу ссылаться на конечный URL.",
+                    redirected.len()
+                ),
+                site_root.to_string(),
+                json!({"count": redirected.len(), "links": redirected.iter().take(10).collect::<Vec<_>>()}),
+                "Заменить внутренние ссылки на конечные URL без цепочки редиректов.",
+                "nice_to_have",
+                &["programmer", "content_manager"],
+            ));
         }
     }
 
-    // Взаимность hreflang и доступность языковых версий.
+    // Карта фактов по нормализованным URL — пригодится для hreflang, canonical и sitemap.
     let mut page_facts: BTreeMap<String, &PageFacts> = BTreeMap::new();
     for page in pages {
         for raw in [&page.final_url, &page.url] {
@@ -408,6 +532,124 @@ async fn extra_network_findings(
             }
         }
     }
+
+    // Битые ресурсы страницы: картинки, скрипты, стили, iframe.
+    let mut resource_urls: BTreeMap<String, String> = BTreeMap::new();
+    for page in pages {
+        for resource in &page.resource_urls {
+            resource_urls
+                .entry(resource.clone())
+                .or_insert_with(|| page.url.clone());
+        }
+    }
+    const RESOURCE_CAP: usize = 200;
+    state.resources_complete = resource_urls.len() <= RESOURCE_CAP;
+    if !resource_urls.is_empty() {
+        let items: Vec<String> = resource_urls.keys().take(RESOURCE_CAP).cloned().collect();
+        let results: Vec<(String, Result<u16, String>)> =
+            futures_util::stream::iter(items.into_iter().map(|url| async move {
+                let status = fetch_url(&url, UaProfile::SelfUa, 10, 512 * 1024)
+                    .await
+                    .map(|result| result.status)
+                    .map_err(|error| error.to_string());
+                (url, status)
+            }))
+            .buffer_unordered(6)
+            .collect()
+            .await;
+        let mut broken = Vec::new();
+        for (url, result) in results {
+            match result {
+                Ok(code) if code >= 400 && !matches!(code, 401 | 403 | 429) => {
+                    broken.push(json!({
+                        "url": url,
+                        "status": code,
+                        "found_on": resource_urls.get(&url)
+                    }));
+                }
+                Err(error) if !error.contains("внутреннюю сеть") => {
+                    broken.push(json!({
+                        "url": url,
+                        "error": error.chars().take(160).collect::<String>(),
+                        "found_on": resource_urls.get(&url)
+                    }));
+                }
+                _ => {}
+            }
+        }
+        if !broken.is_empty() {
+            findings.push(finding_link(
+                "broken_resources",
+                "technical",
+                "Битые ресурсы страницы",
+                format!(
+                    "Найдено недоступных ресурсов страницы: {} (картинки, скрипты, стили, iframe). Ломается отображение и поведение сайта.",
+                    broken.len()
+                ),
+                site_root.to_string(),
+                json!({"count": broken.len(), "resources": broken.iter().take(10).collect::<Vec<_>>()}),
+                "Исправить пути к ресурсам или вернуть им 200; удалить неиспользуемые подключения.",
+                "important",
+                &["programmer"],
+            ));
+        }
+    }
+
+    // Битые внешние ссылки.
+    let mut external_urls: BTreeMap<String, String> = BTreeMap::new();
+    for page in pages {
+        for link in &page.external_links {
+            external_urls
+                .entry(link.clone())
+                .or_insert_with(|| page.url.clone());
+        }
+    }
+    const EXTERNAL_CAP: usize = 80;
+    state.external_links_complete = external_urls.len() <= EXTERNAL_CAP;
+    if !external_urls.is_empty() {
+        let items: Vec<String> = external_urls.keys().take(EXTERNAL_CAP).cloned().collect();
+        let results: Vec<(String, Result<u16, String>)> =
+            futures_util::stream::iter(items.into_iter().map(|url| async move {
+                let status = fetch_url(&url, UaProfile::SelfUa, 10, 256 * 1024)
+                    .await
+                    .map(|result| result.status)
+                    .map_err(|error| error.to_string());
+                (url, status)
+            }))
+            .buffer_unordered(6)
+            .collect()
+            .await;
+        let mut broken = Vec::new();
+        for (url, result) in results {
+            if let Ok(code) = result {
+                if code >= 400 && !matches!(code, 401 | 403 | 429) {
+                    broken.push(json!({
+                        "url": url,
+                        "status": code,
+                        "found_on": external_urls.get(&url)
+                    }));
+                }
+            }
+        }
+        if !broken.is_empty() {
+            findings.push(finding_link(
+                "broken_external_links",
+                "links",
+                "Битые внешние ссылки",
+                format!(
+                    "Найдено недоступных внешних ссылок: {}. Они ведут пользователя на ошибку и подрывают доверие.",
+                    broken.len()
+                ),
+                site_root.to_string(),
+                json!({"count": broken.len(), "links": broken.iter().take(10).collect::<Vec<_>>()}),
+                "Проверить и обновить истёкшие внешние ссылки, заменить на актуальные источники или удалить.",
+                "nice_to_have",
+                &["content_manager", "copywriter"],
+            ));
+        }
+    }
+
+    // Взаимность hreflang и доступность языковых версий.
     let mut hreflang_links: BTreeMap<String, Vec<String>> = BTreeMap::new();
     for page in pages {
         if page.hreflang.is_empty() {
@@ -432,27 +674,21 @@ async fn extra_network_findings(
             }
         }
     }
+    const HREFLANG_CAP: usize = 80;
+    let hreflang_keys: Vec<String> = hreflang_links
+        .keys()
+        .filter(|target| !page_facts.contains_key(*target))
+        .cloned()
+        .collect();
+    state.hreflang_complete = hreflang_keys.len() <= HREFLANG_CAP;
     if !hreflang_links.is_empty() {
-        let to_fetch: Vec<String> = hreflang_links
-            .keys()
-            .filter(|target| !page_facts.contains_key(*target))
-            .take(12)
-            .cloned()
-            .collect();
+        let to_fetch: Vec<String> = hreflang_keys.into_iter().take(HREFLANG_CAP).collect();
         type FetchedHreflang = (String, Option<(u16, Vec<String>)>);
         let fetched: Vec<FetchedHreflang> =
             futures_util::stream::iter(to_fetch.into_iter().map(|target| async move {
                 let data = match fetch_html(&target, 15, 1024 * 1024).await {
                     Ok((res, _)) => {
-                        let facts = analyze_html(
-                            site_root,
-                            &target,
-                            &res.final_url,
-                            res.status,
-                            &res.text_lossy(),
-                            res.elapsed_ms,
-                            false,
-                        );
+                        let facts = analyze_fetch_result(site_root, &target, &res, false);
                         let base = Url::parse(&res.final_url)
                             .or_else(|_| Url::parse(&target))
                             .unwrap_or_else(|_| site_root.clone());
@@ -508,48 +744,370 @@ async fn extra_network_findings(
             }
         }
         if !missing_return.is_empty() {
-            findings.push(NewFinding {
-                fingerprint: "hreflang:no_return:site".into(),
-                check_id: "hreflang_no_return".into(),
-                category: "hreflang".into(),
-                title: "hreflang без взаимной ссылки".into(),
-                description: format!(
+            findings.push(finding_link(
+                "hreflang_no_return",
+                "hreflang",
+                "hreflang без взаимной ссылки",
+                format!(
                     "Найдено языковых связок без обратной ссылки hreflang: {}. Поисковик может не склеить версии.",
                     missing_return.len()
                 ),
-                target: site_root.to_string(),
-                evidence: json!({"examples": missing_return.iter().take(10).collect::<Vec<_>>()}),
-                recommendation: "Добавить взаимные hreflang на обе страницы либо убрать лишнюю ссылку.".into(),
-                priority: "important".into(),
-                assignees: vec!["programmer".into()],
-                confidence: "confirmed".into(),
-            });
+                site_root.to_string(),
+                json!({"examples": missing_return.iter().take(10).collect::<Vec<_>>()}),
+                "Добавить взаимные hreflang на обе страницы либо убрать лишнюю ссылку.",
+                "important",
+                &["programmer"],
+            ));
         }
         if !broken.is_empty() {
-            findings.push(NewFinding {
-                fingerprint: "hreflang:broken:site".into(),
-                check_id: "hreflang_broken".into(),
-                category: "hreflang".into(),
-                title: "hreflang ведёт на недоступные страницы".into(),
-                description: format!(
+            findings.push(finding_link(
+                "hreflang_broken",
+                "hreflang",
+                "hreflang ведёт на недоступные страницы",
+                format!(
                     "Языковые версии из hreflang отвечают ошибкой: {}.",
                     broken.len()
                 ),
-                target: site_root.to_string(),
-                evidence: json!({"examples": broken.iter().take(10).collect::<Vec<_>>()}),
-                recommendation:
-                    "Проверить адреса языковых версий и обновить hreflang на рабочие URL.".into(),
-                priority: "important".into(),
-                assignees: vec!["programmer".into()],
-                confidence: "confirmed".into(),
-            });
+                site_root.to_string(),
+                json!({"examples": broken.iter().take(10).collect::<Vec<_>>()}),
+                "Проверить адреса языковых версий и обновить hreflang на рабочие URL.",
+                "important",
+                &["programmer"],
+            ));
         }
     }
 
-    findings
+    // Проверка целей canonical: доступность, редиректы, noindex.
+    let mut canonical_targets: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    for page in pages
+        .iter()
+        .filter(|page| is_html_content_type(&page.content_type))
+    {
+        let Some(raw) = page
+            .canonical
+            .as_deref()
+            .map(str::trim)
+            .filter(|v| !v.is_empty())
+        else {
+            continue;
+        };
+        let base_url = Url::parse(&page.final_url)
+            .or_else(|_| Url::parse(&page.url))
+            .unwrap_or_else(|_| site_root.clone());
+        let Some(target) = normalize_url(&base_url, raw) else {
+            continue;
+        };
+        if !same_site(site_root, &target) {
+            continue;
+        }
+        let self_url = normalize_url(&base_url, base_url.as_str());
+        if self_url.as_ref().map(|item| item.to_string()) != Some(target.to_string()) {
+            canonical_targets
+                .entry(target.to_string())
+                .or_default()
+                .push(page.url.clone());
+        }
+    }
+    const CANONICAL_CAP: usize = 50;
+    let canonical_to_fetch: Vec<String> = canonical_targets
+        .keys()
+        .filter(|target| !page_facts.contains_key(*target))
+        .cloned()
+        .collect();
+    state.canonical_complete = canonical_to_fetch.len() <= CANONICAL_CAP;
+    if !canonical_targets.is_empty() {
+        let to_fetch: Vec<String> = canonical_to_fetch.into_iter().take(CANONICAL_CAP).collect();
+        let fetched: Vec<CanonicalFetchItem> =
+            futures_util::stream::iter(to_fetch.into_iter().map(|target| async move {
+                let data = match fetch_html(&target, 15, 1024 * 1024).await {
+                    Ok((res, _)) => {
+                        let mut facts = analyze_fetch_result(site_root, &target, &res, false);
+                        facts.x_robots_tag = x_robots_from_headers(&res.headers);
+                        Some((res.status, res.final_url, has_noindex(&facts)))
+                    }
+                    Err(_) => None,
+                };
+                (target, data)
+            }))
+            .buffer_unordered(4)
+            .collect()
+            .await;
+        let fetched_map: BTreeMap<String, Option<(u16, String, bool)>> =
+            fetched.into_iter().collect();
+        let mut broken = Vec::new();
+        let mut redirected = Vec::new();
+        let mut noindex_targets = Vec::new();
+        for (target, sources) in &canonical_targets {
+            let data = if let Some(page) = page_facts.get(target) {
+                Some((page.status, page.final_url.clone(), has_noindex(page)))
+            } else {
+                fetched_map.get(target).cloned().flatten()
+            };
+            let Some((status, final_url, noindex)) = data else {
+                continue;
+            };
+            if status >= 400 {
+                broken.push(json!({
+                    "url": target,
+                    "status": status,
+                    "sources": sources.iter().take(5).collect::<Vec<_>>()
+                }));
+                continue;
+            }
+            if !urls_equal_normalized(site_root, target, &final_url) {
+                redirected.push(json!({
+                    "url": target,
+                    "final_url": final_url,
+                    "sources": sources.iter().take(5).collect::<Vec<_>>()
+                }));
+            }
+            if noindex {
+                noindex_targets.push(json!({
+                    "url": target,
+                    "sources": sources.iter().take(5).collect::<Vec<_>>()
+                }));
+            }
+        }
+        if !broken.is_empty() {
+            findings.push(finding_link(
+                "canonical_broken",
+                "canonical",
+                "Canonical ведёт на недоступную страницу",
+                format!("Canonical указывает на URL с ошибкой: {}.", broken.len()),
+                site_root.to_string(),
+                json!({"examples": broken.iter().take(10).collect::<Vec<_>>()}),
+                "Исправить canonical на рабочий URL или убрать ссылку на несуществующую страницу.",
+                "important",
+                &["programmer"],
+            ));
+        }
+        if !redirected.is_empty() {
+            findings.push(finding_link(
+                "canonical_redirect",
+                "canonical",
+                "Canonical ведёт на редирект",
+                format!(
+                    "Canonical указывает на URL, который редиректит: {}. Поисковик может проигнорировать такой canonical.",
+                    redirected.len()
+                ),
+                site_root.to_string(),
+                json!({"examples": redirected.iter().take(10).collect::<Vec<_>>()}),
+                "Указать в canonical конечный URL без редиректа.",
+                "important",
+                &["programmer"],
+            ));
+        }
+        if !noindex_targets.is_empty() {
+            findings.push(finding_link(
+                "canonical_noindex",
+                "canonical",
+                "Canonical ведёт на страницу с noindex",
+                format!(
+                    "Canonical указывает на страницы с noindex: {}. Страницы-источники тоже могут выпасть из индекса.",
+                    noindex_targets.len()
+                ),
+                site_root.to_string(),
+                json!({"examples": noindex_targets.iter().take(10).collect::<Vec<_>>()}),
+                "Убрать noindex с целевой страницы или перестать склеивать на неё canonical.",
+                "important",
+                &["programmer"],
+            ));
+        }
+    }
+
+    // Проверка URL из sitemap: статус, редиректы, noindex, попутно граф ссылок.
+    const SITEMAP_CAP: usize = 200;
+    let mut sitemap_urls: Vec<String> = Vec::new();
+    let mut seen_sitemap = BTreeSet::new();
+    for raw in &sitemap.urls {
+        if let Ok(url) = Url::parse(raw) {
+            if same_site(site_root, &url) {
+                if let Some(norm) = normalize_url(site_root, url.as_str()) {
+                    let key = norm.to_string();
+                    if seen_sitemap.insert(key.clone()) {
+                        sitemap_urls.push(key);
+                    }
+                }
+            }
+        }
+    }
+    state.sitemap_urls_complete = !sitemap.truncated && sitemap_urls.len() <= SITEMAP_CAP;
+    if !sitemap_urls.is_empty() {
+        let mut linked_from_sitemap: BTreeSet<String> = BTreeSet::new();
+        for page in pages {
+            for link in &page.internal_links {
+                linked_from_sitemap.insert(link.clone());
+            }
+        }
+        let to_fetch: Vec<String> = sitemap_urls
+            .iter()
+            .filter(|url| !page_facts.contains_key(*url))
+            .take(SITEMAP_CAP)
+            .cloned()
+            .collect();
+        let fetched: Vec<SitemapFetchItem> =
+            futures_util::stream::iter(to_fetch.into_iter().map(|target| async move {
+                let data = match fetch_html(&target, 15, 1024 * 1024).await {
+                    Ok((res, _)) => {
+                        let mut facts = analyze_fetch_result(site_root, &target, &res, false);
+                        facts.x_robots_tag = x_robots_from_headers(&res.headers);
+                        Some((
+                            res.status,
+                            res.final_url,
+                            has_noindex(&facts),
+                            facts.internal_links,
+                        ))
+                    }
+                    Err(_) => None,
+                };
+                (target, data)
+            }))
+            .buffer_unordered(6)
+            .collect()
+            .await;
+        let fetched_map: BTreeMap<String, SitemapFetchData> = fetched.into_iter().collect();
+        let mut errors = Vec::new();
+        let mut redirected = Vec::new();
+        let mut noindex_urls = Vec::new();
+        for target in &sitemap_urls {
+            let data = if let Some(page) = page_facts.get(target) {
+                Some((
+                    page.status,
+                    page.final_url.clone(),
+                    has_noindex(page),
+                    page.internal_links.clone(),
+                ))
+            } else {
+                fetched_map.get(target).cloned().flatten()
+            };
+            let Some((status, final_url, noindex, links)) = data else {
+                continue;
+            };
+            for link in links {
+                linked_from_sitemap.insert(link);
+            }
+            if status >= 400 || status == 0 {
+                errors.push(json!({"url": target, "status": status}));
+                continue;
+            }
+            if !urls_equal_normalized(site_root, target, &final_url) {
+                redirected.push(json!({"url": target, "final_url": final_url}));
+            }
+            if noindex {
+                noindex_urls.push(json!({"url": target}));
+            }
+        }
+        if !errors.is_empty() {
+            findings.push(finding_link(
+                "sitemap_url_error",
+                "sitemap",
+                "В sitemap есть недоступные URL",
+                format!(
+                    "URL из sitemap отвечают ошибкой: {}. Поисковик будет тратить обход на битые адреса.",
+                    errors.len()
+                ),
+                sitemap.url.clone(),
+                json!({"count": errors.len(), "examples": errors.iter().take(10).collect::<Vec<_>>()}),
+                "Убрать из sitemap недоступные URL или восстановить страницы; в sitemap должны быть только 200-страницы.",
+                "important",
+                &["programmer"],
+            ));
+        }
+        if !redirected.is_empty() {
+            findings.push(finding_link(
+                "sitemap_url_redirect",
+                "sitemap",
+                "URL в sitemap отдают редиректы",
+                format!("URL из sitemap редиректят: {}.", redirected.len()),
+                sitemap.url.clone(),
+                json!({"count": redirected.len(), "examples": redirected.iter().take(10).collect::<Vec<_>>()}),
+                "Заменить в sitemap адреса на конечные URL без редиректа.",
+                "important",
+                &["programmer"],
+            ));
+        }
+        if !noindex_urls.is_empty() {
+            findings.push(finding_link(
+                "sitemap_url_noindex",
+                "sitemap",
+                "В sitemap есть страницы с noindex",
+                format!(
+                    "URL из sitemap закрыты от индексации: {}. Это противоречит sitemap и размывает обход.",
+                    noindex_urls.len()
+                ),
+                sitemap.url.clone(),
+                json!({"count": noindex_urls.len(), "examples": noindex_urls.iter().take(10).collect::<Vec<_>>()}),
+                "Убрать noindex-страницы из sitemap или открыть их для индексации, если они нужны в поиске.",
+                "important",
+                &["programmer"],
+            ));
+        }
+        if state.sitemap_urls_complete && !sitemap_urls.is_empty() {
+            let root_norm = normalize_url(site_root, site_root.as_str()).map(|u| u.to_string());
+            let mut orphans: Vec<String> = sitemap_urls
+                .iter()
+                .filter(|url| {
+                    root_norm.as_deref() != Some(url.as_str())
+                        && !linked_from_sitemap.contains(*url)
+                })
+                .cloned()
+                .collect();
+            orphans.sort();
+            if !orphans.is_empty() {
+                findings.push(finding_link(
+                    "orphan_pages",
+                    "links",
+                    "Страницы из sitemap без внутренних ссылок",
+                    format!(
+                        "В sitemap есть {} URL, на которые не ссылается ни одна проверенная страница сайта (сироты или слабо связанные страницы).",
+                        orphans.len()
+                    ),
+                    site_root.to_string(),
+                    json!({"count": orphans.len(), "examples": orphans.iter().take(20).collect::<Vec<_>>()}),
+                    "Добавить внутренние ссылки на важные страницы с релевантных разделов или убрать лишние URL из sitemap.",
+                    "nice_to_have",
+                    &["content_manager", "programmer"],
+                ));
+            }
+        }
+    }
+
+    // Базовые проверки безопасности по заголовкам главной.
+    if let (Some(headers), Some(final_url)) = (homepage_headers, homepage_final_url) {
+        if final_url.starts_with("https://") {
+            let missing = [
+                ("strict-transport-security", "HSTS"),
+                ("x-content-type-options", "X-Content-Type-Options"),
+                ("referrer-policy", "Referrer-Policy"),
+                ("content-security-policy", "Content-Security-Policy"),
+            ]
+            .iter()
+            .filter(|(header, _)| header_value(headers, header).is_none())
+            .map(|(_, label)| *label)
+            .collect::<Vec<_>>();
+            if !missing.is_empty() {
+                findings.push(finding_link(
+                    "security_headers",
+                    "security",
+                    "Не хватает базовых security-заголовков",
+                    format!(
+                        "На главной не найдены заголовки: {}. Это не влияет напрямую на ранжирование, но снижает защищённость и доверие браузеров.",
+                        missing.join(", ")
+                    ),
+                    site_root.to_string(),
+                    json!({"missing": missing}),
+                    "Добавить HSTS, X-Content-Type-Options: nosniff, Referrer-Policy и Content-Security-Policy на уровне сервера/приложения.",
+                    "nice_to_have",
+                    &["programmer"],
+                ));
+            }
+        }
+    }
+
+    (findings, state)
 }
 
-fn lighthouse_findings(summary: &Value) -> Vec<NewFinding> {
+fn lighthouse_findings(summary: &Value, target: &str, fp_suffix: &str) -> Vec<NewFinding> {
     let mut findings = Vec::new();
     if !summary.is_object() {
         return findings;
@@ -566,11 +1124,12 @@ fn lighthouse_findings(summary: &Value) -> Vec<NewFinding> {
             .filter_map(|item| item["title"].as_str().map(str::to_string))
             .collect();
         let metrics = &summary["metrics"];
+        let strategy = summary["strategy"].as_str().unwrap_or("mobile");
         let lcp = metrics["lcp_ms"].as_f64();
         let cls = metrics["cls"].as_f64();
         let tbt = metrics["tbt_ms"].as_f64();
         findings.push(NewFinding {
-            fingerprint: "lighthouse:performance:site".into(),
+            fingerprint: format!("lighthouse:performance:{fp_suffix}"),
             check_id: "lighthouse_performance".into(),
             category: "speed".into(),
             title: if score < 50 {
@@ -579,7 +1138,7 @@ fn lighthouse_findings(summary: &Value) -> Vec<NewFinding> {
                 format!("Lighthouse Performance требует улучшений: {score}/100")
             },
             description: format!(
-                "Локальный Lighthouse (mobile) для главной: Performance {score}/100, LCP {}, CLS {}, TBT {}. Возможности ускорения: {}.",
+                "Локальный Lighthouse ({strategy}, {target}): Performance {score}/100, LCP {}, CLS {}, TBT {}. Возможности ускорения: {}.",
                 lcp.map(|value| format!("{value:.0} мс"))
                     .unwrap_or_else(|| "—".into()),
                 cls.map(|value| format!("{value:.3}"))
@@ -592,7 +1151,7 @@ fn lighthouse_findings(summary: &Value) -> Vec<NewFinding> {
                     titles.join("; ")
                 }
             ),
-            target: "/".into(),
+            target: target.to_string(),
             evidence: json!({
                 "scores": scores,
                 "metrics": metrics,
@@ -612,6 +1171,61 @@ fn lighthouse_findings(summary: &Value) -> Vec<NewFinding> {
             } else {
                 "nice_to_have".into()
             },
+            assignees: vec!["programmer".into()],
+            confidence: "confirmed".into(),
+        });
+    }
+    if let Some(score) = scores["accessibility"].as_i64().filter(|score| *score < 90) {
+        let failures = summary["accessibility_failures"]
+            .as_array()
+            .cloned()
+            .unwrap_or_default();
+        let titles: Vec<String> = failures
+            .iter()
+            .filter_map(|item| item["title"].as_str().map(str::to_string))
+            .collect();
+        findings.push(NewFinding {
+            fingerprint: format!("lighthouse:accessibility:{fp_suffix}"),
+            check_id: "lighthouse_accessibility".into(),
+            category: "technical".into(),
+            title: format!("Lighthouse Accessibility требует улучшений: {score}/100"),
+            description: format!(
+                "Локальный Lighthouse (mobile, {target}): Accessibility {score}/100. Основные замечания: {}.",
+                if titles.is_empty() { "см. отчёт Lighthouse".to_string() } else { titles.join("; ") }
+            ),
+            target: target.to_string(),
+            evidence: json!({"accessibility_score": score, "failures": failures.iter().take(10).collect::<Vec<_>>()}),
+            recommendation: format!("Разобрать замечания доступности по отчёту Lighthouse для {target}: контраст, alt, подписи к полям, semantic HTML."),
+            priority: if score < 70 { "important".into() } else { "nice_to_have".into() },
+            assignees: vec!["programmer".into()],
+            confidence: "confirmed".into(),
+        });
+    }
+    if let Some(score) = scores["best_practices"]
+        .as_i64()
+        .filter(|score| *score < 90)
+    {
+        let failures = summary["best_practices_failures"]
+            .as_array()
+            .cloned()
+            .unwrap_or_default();
+        let titles: Vec<String> = failures
+            .iter()
+            .filter_map(|item| item["title"].as_str().map(str::to_string))
+            .collect();
+        findings.push(NewFinding {
+            fingerprint: format!("lighthouse:best-practices:{fp_suffix}"),
+            check_id: "lighthouse_best_practices".into(),
+            category: "technical".into(),
+            title: format!("Lighthouse Best Practices требует улучшений: {score}/100"),
+            description: format!(
+                "Локальный Lighthouse (mobile, {target}): Best Practices {score}/100. Замечания: {}.",
+                if titles.is_empty() { "см. отчёт Lighthouse".to_string() } else { titles.join("; ") }
+            ),
+            target: target.to_string(),
+            evidence: json!({"best_practices_score": score, "failures": failures.iter().take(10).collect::<Vec<_>>()}),
+            recommendation: format!("Исправить замечания Best Practices по отчёту Lighthouse для {target}: устаревшие API, ошибки консоли, безопасность ресурсов."),
+            priority: "nice_to_have".into(),
             assignees: vec!["programmer".into()],
             confidence: "confirmed".into(),
         });
@@ -637,26 +1251,27 @@ fn lighthouse_findings(summary: &Value) -> Vec<NewFinding> {
         })
         .unwrap_or_default();
     if !seo_failures.is_empty() {
+        let strategy = summary["strategy"].as_str().unwrap_or("mobile");
         let titles: Vec<String> = seo_failures
             .iter()
             .filter_map(|item| item["title"].as_str().map(str::to_string))
             .collect();
         findings.push(NewFinding {
-            fingerprint: "lighthouse:seo:site".into(),
+            fingerprint: format!("lighthouse:seo:{fp_suffix}"),
             check_id: "lighthouse_seo".into(),
             category: "technical".into(),
             title: "Lighthouse SEO: есть проваленные проверки".into(),
             description: format!(
-                "Локальный Lighthouse (mobile) по главной нашёл проблемы SEO, не покрытые базовыми проверками: {}.",
+                "Локальный Lighthouse ({strategy}, {target}) нашёл проблемы SEO, не покрытые базовыми проверками: {}.",
                 titles.join("; ")
             ),
-            target: "/".into(),
+            target: target.to_string(),
             evidence: json!({
                 "seo_score": scores["seo"],
                 "failures": seo_failures.iter().take(10).collect::<Vec<_>>()
             }),
             recommendation: format!(
-                "Исправить по отчёту Lighthouse: {}; полный JSON доступен через artifact_read или повторный lighthouse_audit.",
+                "Исправить по отчёту Lighthouse для {target}: {}; полный JSON доступен через artifact_read или повторный lighthouse_audit.",
                 titles.join("; ")
             ),
             priority: "important".into(),
@@ -664,7 +1279,124 @@ fn lighthouse_findings(summary: &Value) -> Vec<NewFinding> {
             confidence: "confirmed".into(),
         });
     }
+    let console_errors = summary["console_errors"]
+        .as_array()
+        .cloned()
+        .unwrap_or_default();
+    if !console_errors.is_empty() {
+        findings.push(NewFinding {
+            fingerprint: format!("lighthouse:console:{fp_suffix}"),
+            check_id: "lighthouse_console_errors".into(),
+            category: "technical".into(),
+            title: "Ошибки JavaScript в консоли".into(),
+            description: format!(
+                "В браузере на {target} зафиксировано ошибок в консоли: {}. Ошибки JS могут ломать интерактивность и влиять на индексацию динамического контента.",
+                console_errors.len()
+            ),
+            target: target.to_string(),
+            evidence: json!({"count": console_errors.len(), "errors": console_errors.iter().take(10).collect::<Vec<_>>()}),
+            recommendation: format!(
+                "Открыть DevTools → Console на {target} и исправить ошибки скриптов; проверить ключевые шаблоны через lighthouse_audit."
+            ),
+            priority: "important".into(),
+            assignees: vec!["programmer".into()],
+            confidence: "confirmed".into(),
+        });
+    }
     findings
+}
+
+fn finding_templates(finding: &Finding) -> BTreeSet<String> {
+    let mut out = BTreeSet::new();
+    let Some(evidence) = finding.evidence.as_object() else {
+        return out;
+    };
+    if let Some(items) = evidence.get("templates").and_then(Value::as_array) {
+        for item in items {
+            if let Some(text) = item.as_str() {
+                for part in text
+                    .split(", ")
+                    .map(str::trim)
+                    .filter(|part| !part.is_empty())
+                {
+                    out.insert(part.to_string());
+                }
+            }
+        }
+    }
+    if let Some(items) = evidence.get("examples").and_then(Value::as_array) {
+        for item in items {
+            if let Some(template) = item.get("template").and_then(Value::as_str) {
+                for part in template
+                    .split(", ")
+                    .map(str::trim)
+                    .filter(|part| !part.is_empty())
+                {
+                    out.insert(part.to_string());
+                }
+            }
+        }
+    }
+    if let Some(items) = evidence.get("pages").and_then(Value::as_array) {
+        for item in items {
+            if let Some(template) = item.get("template").and_then(Value::as_str) {
+                out.insert(template.to_string());
+            }
+        }
+    }
+    out
+}
+
+fn is_site_check(check_id: &str) -> bool {
+    matches!(
+        check_id,
+        "robots_missing"
+            | "robots_issue"
+            | "robots_block_ai"
+            | "robots_blocked_urls"
+            | "sitemap_missing"
+            | "sitemap_issue"
+            | "sitemap_no_lastmod"
+            | "sitemap_url_error"
+            | "sitemap_url_redirect"
+            | "sitemap_url_noindex"
+            | "no_https"
+            | "broken_internal_links"
+            | "internal_links_server_error"
+            | "links_redirect"
+            | "broken_resources"
+            | "broken_external_links"
+            | "soft_404_response"
+            | "hreflang_no_return"
+            | "hreflang_broken"
+            | "canonical_broken"
+            | "canonical_redirect"
+            | "canonical_noindex"
+            | "orphan_pages"
+            | "lighthouse_performance"
+            | "lighthouse_seo"
+            | "lighthouse_console_errors"
+            | "lighthouse_accessibility"
+            | "lighthouse_best_practices"
+            | "security_headers"
+    )
+}
+
+fn can_close_finding(
+    finding: &Finding,
+    current_templates: &BTreeSet<String>,
+    complete_checks: &BTreeSet<String>,
+) -> bool {
+    if is_site_check(&finding.check_id) {
+        return complete_checks.contains(&finding.check_id);
+    }
+    let templates = finding_templates(finding);
+    if templates.is_empty() {
+        return false;
+    }
+    templates
+        .iter()
+        .all(|template| current_templates.contains(template))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -750,6 +1482,7 @@ async fn run_audit_inner(
     let mut candidates: BTreeMap<String, Url> = BTreeMap::new();
     let mut in_sitemap: BTreeSet<String> = BTreeSet::new();
     let mut sources: BTreeMap<String, String> = BTreeMap::new();
+    let mut blocked_by_robots: BTreeSet<String> = BTreeSet::new();
     for raw in &sitemap.urls {
         if let Ok(parsed) = Url::parse(raw) {
             if same_site(&site_root, &parsed) {
@@ -759,6 +1492,10 @@ async fn run_audit_inner(
                         continue;
                     }
                     if !in_scope(&url, &scope) {
+                        continue;
+                    }
+                    if robots.blocked_by_robots(&url) {
+                        blocked_by_robots.insert(url.to_string());
                         continue;
                     }
                     let key = url.to_string();
@@ -779,15 +1516,7 @@ async fn run_audit_inner(
             if result.status >= 400 {
                 warnings.push(format!("главная страница вернула HTTP {}", result.status));
             }
-            let facts = analyze_html(
-                &site_root,
-                site_root.as_str(),
-                &result.final_url,
-                result.status,
-                &result.text_lossy(),
-                result.elapsed_ms,
-                false,
-            );
+            let facts = analyze_fetch_result(&site_root, site_root.as_str(), &result, false);
             for link in &facts.internal_links {
                 if let Ok(parsed) = Url::parse(link) {
                     if same_site(&site_root, &parsed) {
@@ -797,6 +1526,12 @@ async fn run_audit_inner(
                         }
                         if !in_scope(&parsed, &scope) {
                             continue;
+                        }
+                        if let Some(norm) = normalize_url(&site_root, parsed.as_str()) {
+                            if robots.blocked_by_robots(&norm) {
+                                blocked_by_robots.insert(norm.to_string());
+                                continue;
+                            }
                         }
                         let key = parsed.to_string();
                         candidates.entry(key.clone()).or_insert(parsed);
@@ -859,6 +1594,10 @@ async fn run_audit_inner(
             if url == site_root || !in_scope(&url, &scope) {
                 continue;
             }
+            if robots.blocked_by_robots(&url) {
+                blocked_by_robots.insert(url.to_string());
+                continue;
+            }
             let key = url.to_string();
             let result = if let Some(cached) = cache.get(&key) {
                 cached.clone()
@@ -875,15 +1614,7 @@ async fn run_audit_inner(
             if result.status >= 400 {
                 continue;
             }
-            let facts = analyze_html(
-                &site_root,
-                url.as_str(),
-                &result.final_url,
-                result.status,
-                &result.text_lossy(),
-                result.elapsed_ms,
-                false,
-            );
+            let facts = analyze_fetch_result(&site_root, url.as_str(), &result, false);
             for link in facts.internal_links {
                 if let Ok(parsed) = Url::parse(&link) {
                     if same_site(&site_root, &parsed) {
@@ -893,6 +1624,12 @@ async fn run_audit_inner(
                         }
                         if !in_scope(&parsed, &scope) {
                             continue;
+                        }
+                        if let Some(norm) = normalize_url(&site_root, parsed.as_str()) {
+                            if robots.blocked_by_robots(&norm) {
+                                blocked_by_robots.insert(norm.to_string());
+                                continue;
+                            }
                         }
                         let link_key = parsed.to_string();
                         if !candidates.contains_key(&link_key) {
@@ -1010,6 +1747,11 @@ async fn run_audit_inner(
     let mut fetch_errors = Vec::new();
     for url in &sample {
         cancelled(&cancel)?;
+        if let Some(delay) = robots.crawl_delay {
+            if delay > 0.0 && !cache.contains_key(url.as_str()) {
+                tokio::time::sleep(std::time::Duration::from_secs_f32(delay.min(3.0))).await;
+            }
+        }
         progress.checked = pages.len();
         progress.emit(
             "running",
@@ -1029,11 +1771,13 @@ async fn run_audit_inner(
                     match render_with_scrapling(workarea, mcp, url.as_str()) {
                         Some(html) if !html.is_empty() => Some(FetchResult {
                             status: 200,
+                            initial_status: 200,
                             final_url: url.to_string(),
                             headers: Vec::new(),
                             body: html.into_bytes(),
                             elapsed_ms: 0,
                             truncated: false,
+                            redirects: Vec::new(),
                         }),
                         _ => {
                             fetch_errors.push(format!("{url}: {error}"));
@@ -1062,20 +1806,8 @@ async fn run_audit_inner(
                 }
             }
         }
-        let x_robots_tag = res
-            .headers
-            .iter()
-            .find(|(key, _)| key.eq_ignore_ascii_case("x-robots-tag"))
-            .map(|(_, value)| value.to_lowercase());
-        let mut facts = analyze_html(
-            &site_root,
-            url.as_str(),
-            &res.final_url,
-            res.status,
-            &res.text_lossy(),
-            res.elapsed_ms,
-            false,
-        );
+        let x_robots_tag = x_robots_from_headers(&res.headers);
+        let mut facts = analyze_fetch_result(&site_root, url.as_str(), res, false);
         facts.x_robots_tag = x_robots_tag.clone();
         if facts.js_heavy && browser::browser_available() {
             let u = url.to_string();
@@ -1093,6 +1825,8 @@ async fn run_audit_inner(
                         true,
                     );
                     facts.x_robots_tag = x_robots_tag;
+                    facts.initial_status = res.initial_status;
+                    facts.redirects = res.redirects.clone();
                     rendered_count += 1;
                     res.body = html.into_bytes();
                     res.status = page.status.max(200);
@@ -1143,34 +1877,92 @@ async fn run_audit_inner(
         }
     }
 
-    // Локальный Lighthouse главной через встроенный Chromium (без серверов Google).
+    // Локальный Lighthouse главной и ключевого шаблона через встроенный Chromium.
     let mut homepage_lighthouse = Value::Null;
+    let mut homepage_lighthouse_desktop = Value::Null;
+    let mut template_lighthouse: Vec<Value> = Vec::new();
+    let mut lighthouse_complete = lighthouse::available();
     if lighthouse::available() {
-        progress.emit(
-            "running",
-            "analyze",
-            "Запускаем локальный Lighthouse для главной",
-            None,
-            None,
-            None,
-        );
-        let url = site_root.to_string();
-        let output = audit_dir.join("lighthouse").join("homepage-mobile.json");
-        match lighthouse::run(&url, "mobile", &output).await {
-            Ok(summary) => {
-                if let Ok(meta) = fs::metadata(&output) {
-                    let _ = store.add_artifact(
-                        Some(audit_id),
-                        Some(session_id),
-                        "lighthouse_json",
-                        &output.to_string_lossy(),
-                        meta.len() as i64,
-                        None,
-                    );
+        for (strategy, file_name, slot) in [
+            ("mobile", "homepage-mobile.json", "homepage"),
+            ("desktop", "homepage-desktop.json", "desktop"),
+        ] {
+            progress.emit(
+                "running",
+                "analyze",
+                &format!("Запускаем локальный Lighthouse для главной ({strategy})"),
+                None,
+                None,
+                None,
+            );
+            let url = site_root.to_string();
+            let output = audit_dir.join("lighthouse").join(file_name);
+            match lighthouse::run(&url, strategy, &output).await {
+                Ok(summary) => {
+                    if let Ok(meta) = fs::metadata(&output) {
+                        let _ = store.add_artifact(
+                            Some(audit_id),
+                            Some(session_id),
+                            "lighthouse_json",
+                            &output.to_string_lossy(),
+                            meta.len() as i64,
+                            None,
+                        );
+                    }
+                    if slot == "homepage" {
+                        homepage_lighthouse = summary;
+                    } else {
+                        homepage_lighthouse_desktop = summary;
+                    }
                 }
-                homepage_lighthouse = summary;
+                Err(error) => {
+                    lighthouse_complete = false;
+                    warnings.push(format!(
+                        "Lighthouse главной ({strategy}) не выполнен: {error}"
+                    ));
+                }
             }
-            Err(error) => warnings.push(format!("Lighthouse главной не выполнен: {error}")),
+        }
+        if let Some(template_url) = pages
+            .iter()
+            .find(|page| {
+                page.template != "/"
+                    && page.status < 400
+                    && is_html_content_type(&page.content_type)
+            })
+            .map(|page| page.url.clone())
+        {
+            progress.emit(
+                "running",
+                "analyze",
+                &format!("Запускаем локальный Lighthouse для шаблона {template_url}"),
+                None,
+                None,
+                None,
+            );
+            let output = audit_dir.join("lighthouse").join(format!(
+                "template-mobile-{}.json",
+                hash_short(&template_url)
+            ));
+            match lighthouse::run(&template_url, "mobile", &output).await {
+                Ok(summary) => {
+                    if let Ok(meta) = fs::metadata(&output) {
+                        let _ = store.add_artifact(
+                            Some(audit_id),
+                            Some(session_id),
+                            "lighthouse_json",
+                            &output.to_string_lossy(),
+                            meta.len() as i64,
+                            None,
+                        );
+                    }
+                    template_lighthouse.push(summary);
+                }
+                Err(error) => {
+                    lighthouse_complete = false;
+                    warnings.push(format!("Lighthouse шаблона не выполнен: {error}"));
+                }
+            }
         }
     }
 
@@ -1190,8 +1982,49 @@ async fn run_audit_inner(
         .and_then(|url| url.join("/").ok())
         .unwrap_or_else(|| site_root.clone());
     let mut deterministic = build_findings(&findings_base, &robots, &sitemap, &pages);
-    deterministic.extend(lighthouse_findings(&homepage_lighthouse));
-    deterministic.extend(extra_network_findings(&site_root, &excluded_sections, &pages).await);
+    deterministic.extend(lighthouse_findings(&homepage_lighthouse, "/", "site"));
+    if !homepage_lighthouse_desktop.is_null() {
+        deterministic.extend(lighthouse_findings(
+            &homepage_lighthouse_desktop,
+            "/",
+            "desktop",
+        ));
+    }
+    for (index, summary) in template_lighthouse.iter().enumerate() {
+        let target = summary["url"].as_str().unwrap_or("/");
+        let suffix = format!("template-{}-{index}", hash_short(target));
+        deterministic.extend(lighthouse_findings(summary, target, &suffix));
+    }
+    let homepage_headers = cache
+        .get(site_root.as_str())
+        .map(|result| result.headers.clone());
+    let (extra_findings, extra_state) = extra_network_findings(
+        &site_root,
+        &excluded_sections,
+        &pages,
+        &sitemap,
+        homepage_headers.as_deref(),
+        homepage_final_url.as_deref(),
+    )
+    .await;
+    deterministic.extend(extra_findings);
+    if !blocked_by_robots.is_empty() {
+        let examples: Vec<&String> = blocked_by_robots.iter().take(20).collect();
+        deterministic.push(finding_link(
+            "robots_blocked_urls",
+            "robots",
+            "robots.txt закрывает URL из sitemap и ссылок",
+            format!(
+                "Найдено {} URL из sitemap или внутренних ссылок, закрытых правилами robots.txt. Поисковик не сможет их обойти.",
+                blocked_by_robots.len()
+            ),
+            "/robots.txt".into(),
+            json!({"count": blocked_by_robots.len(), "examples": examples}),
+            "Проверить правила Disallow в robots.txt: открыть важные разделы и ресурсы, которые должны индексироваться, оставив закрытыми только служебные.",
+            "important",
+            &["programmer"],
+        ));
+    }
     let unreachable: Vec<&PageFacts> = pages.iter().filter(|page| page.status == 0).collect();
     if !unreachable.is_empty() {
         let templates: BTreeSet<String> = unreachable
@@ -1251,30 +2084,116 @@ async fn run_audit_inner(
             new_count += 1;
         }
     }
+    let current_templates: BTreeSet<String> =
+        pages.iter().map(|page| page.template.clone()).collect();
+    let mut complete_checks: BTreeSet<String> = BTreeSet::new();
+    for check in [
+        "robots_missing",
+        "robots_issue",
+        "robots_block_ai",
+        "robots_blocked_urls",
+        "sitemap_missing",
+        "sitemap_issue",
+        "sitemap_no_lastmod",
+    ] {
+        complete_checks.insert(check.to_string());
+    }
+    if homepage_fetched {
+        complete_checks.insert("no_https".into());
+        if homepage_final_url
+            .as_deref()
+            .is_some_and(|url| url.starts_with("https://"))
+        {
+            complete_checks.insert("security_headers".into());
+        }
+    }
+    if extra_state.soft404_checked {
+        complete_checks.insert("soft_404_response".into());
+    }
+    if extra_state.broken_links_complete {
+        for check in [
+            "broken_internal_links",
+            "internal_links_server_error",
+            "links_redirect",
+        ] {
+            complete_checks.insert(check.into());
+        }
+    }
+    if extra_state.hreflang_complete {
+        complete_checks.insert("hreflang_no_return".into());
+        complete_checks.insert("hreflang_broken".into());
+    }
+    if extra_state.canonical_complete {
+        for check in [
+            "canonical_broken",
+            "canonical_redirect",
+            "canonical_noindex",
+        ] {
+            complete_checks.insert(check.into());
+        }
+    }
+    if extra_state.sitemap_urls_complete {
+        for check in [
+            "sitemap_url_error",
+            "sitemap_url_redirect",
+            "sitemap_url_noindex",
+            "orphan_pages",
+        ] {
+            complete_checks.insert(check.into());
+        }
+    }
+    if extra_state.resources_complete {
+        complete_checks.insert("broken_resources".into());
+    }
+    if extra_state.external_links_complete {
+        complete_checks.insert("broken_external_links".into());
+    }
+    if lighthouse_complete && !homepage_lighthouse.is_null() {
+        for check in [
+            "lighthouse_performance",
+            "lighthouse_seo",
+            "lighthouse_console_errors",
+            "lighthouse_accessibility",
+            "lighthouse_best_practices",
+        ] {
+            complete_checks.insert(check.into());
+        }
+    }
     let mut fixed_count = 0usize;
     for old in &old_open {
-        if produced.contains(&old.fingerprint) {
+        if produced.contains(&old.fingerprint) || old.status != "open" {
             continue;
         }
-        if is_deterministic_check(&old.check_id) && old.status == "open" {
+        if is_deterministic_check(&old.check_id)
+            && can_close_finding(old, &current_templates, &complete_checks)
+        {
             let _ = store.set_finding_run(old.id, audit_id, "fixed");
             let _ = store.set_finding_status(old.id, "fixed");
             fixed_count += 1;
+        } else {
+            let _ = store.set_finding_run(old.id, audit_id, "not_checked");
         }
     }
 
-    let all_findings = store.list_findings(session_id, Some(audit_id), None)?;
+    let all_findings = store.findings_for_run(audit_id)?;
+    let active = |f: &Finding| {
+        f.status != "ignored"
+            && !matches!(
+                f.run_status.as_deref(),
+                Some("fixed" | "not_checked" | "ignored")
+            )
+    };
     let blocker = all_findings
         .iter()
-        .filter(|f| f.priority == "blocker" && f.status != "ignored")
+        .filter(|f| active(f) && f.priority == "blocker")
         .count();
     let important = all_findings
         .iter()
-        .filter(|f| f.priority == "important" && f.status != "ignored")
+        .filter(|f| active(f) && f.priority == "important")
         .count();
     let nice = all_findings
         .iter()
-        .filter(|f| f.priority == "nice_to_have" && f.status != "ignored")
+        .filter(|f| active(f) && f.priority == "nice_to_have")
         .count();
     let still_open = all_findings
         .iter()
@@ -1284,6 +2203,35 @@ async fn run_audit_inner(
         .iter()
         .filter(|f| f.run_status.as_deref() == Some("regressed"))
         .count();
+    let not_checked_count = all_findings
+        .iter()
+        .filter(|f| f.run_status.as_deref() == Some("not_checked"))
+        .count();
+    let audit_run_number = store.list_audits(session_id)?.len();
+    let lh_status = if !lighthouse::available() {
+        "not_checked"
+    } else if lighthouse_complete && !homepage_lighthouse.is_null() {
+        "checked"
+    } else {
+        "partial"
+    };
+    let checks = json!([
+        {"id": "robots", "label": "robots.txt и запреты обхода", "status": "checked"},
+        {"id": "sitemap", "label": "sitemap.xml", "status": if sitemap.truncated { "partial" } else { "checked" }, "note": if sitemap.truncated { "часть sitemap не проверена из-за лимита" } else { "" }},
+        {"id": "availability", "label": "Доступность и редиректы", "status": if homepage_fetched { "checked" } else { "not_checked" }},
+        {"id": "pages", "label": "HTML-проверки страниц", "status": if pages.is_empty() { "not_checked" } else { "checked" }},
+        {"id": "canonical", "label": "Canonical", "status": if extra_state.canonical_complete { "checked" } else { "partial" }},
+        {"id": "hreflang", "label": "hreflang", "status": if extra_state.hreflang_complete { "checked" } else { "partial" }},
+        {"id": "internal_links", "label": "Внутренние ссылки", "status": if extra_state.broken_links_complete { "checked" } else { "partial" }},
+        {"id": "resources", "label": "Ресурсы страниц", "status": if extra_state.resources_complete { "checked" } else { "partial" }},
+        {"id": "external_links", "label": "Внешние ссылки", "status": if extra_state.external_links_complete { "checked" } else { "partial" }},
+        {"id": "sitemap_urls", "label": "URL из sitemap (статусы, редиректы, noindex)", "status": if extra_state.sitemap_urls_complete { "checked" } else { "partial" }},
+        {"id": "lighthouse", "label": "Локальный Lighthouse (главная mobile/desktop, шаблон)", "status": lh_status},
+        {"id": "speed_metrics", "label": "Замер скорости Chromium", "status": if homepage_metrics.is_object() { "checked" } else { "not_checked" }},
+        {"id": "security_headers", "label": "Security-заголовки", "status": if complete_checks.contains("security_headers") { "checked" } else { "not_checked" }},
+        {"id": "structured_data", "label": "Структурированная разметка (JSON-LD, Microdata, RDFa)", "status": if pages.is_empty() { "not_checked" } else { "checked" }},
+        {"id": "skills", "label": "Анализ по скиллам и контенту моделью", "status": "agent"}
+    ]);
     let coverage = json!({
         "domain": host,
         "start_url": site_root.to_string(),
@@ -1301,6 +2249,12 @@ async fn run_audit_inner(
         "fetch_errors": fetch_errors,
         "homepage_metrics": homepage_metrics,
         "homepage_lighthouse": homepage_lighthouse,
+        "homepage_lighthouse_desktop": homepage_lighthouse_desktop,
+        "template_lighthouse": template_lighthouse,
+        "audit_run_number": audit_run_number,
+        "blocked_by_robots": blocked_by_robots.len(),
+        "blocked_urls_sample": blocked_by_robots.iter().take(20).collect::<Vec<_>>(),
+        "checks": checks,
         "sample_limit": max_deep,
         "per_template": per_template,
         "excluded_sections": excluded_sections,
@@ -1311,14 +2265,15 @@ async fn run_audit_inner(
         "full_scan_truncated": full_scan_truncated
     });
     let summary = json!({
-        "total": all_findings.iter().filter(|f| f.status != "ignored").count(),
+        "total": all_findings.iter().filter(|f| active(f)).count(),
         "blocker": blocker,
         "important": important,
         "nice_to_have": nice,
         "new": new_count,
         "still_open": still_open,
         "regressed": regressed,
-        "fixed": fixed_count
+        "fixed": fixed_count,
+        "not_checked": not_checked_count
     });
     Ok((coverage, summary, warnings))
 }
@@ -1486,12 +2441,14 @@ pub fn compare_audits(
     let mut fixed = Vec::new();
     let mut remained = Vec::new();
     let mut regressed = Vec::new();
+    let mut not_checked = Vec::new();
     for (fp, item) in &new_map {
         let run_status = item.run_status.as_deref().unwrap_or("");
         match run_status {
             "new" => added.push(json!({"id": item.id, "title": item.title, "priority": item.priority, "fingerprint": fp})),
             "fixed" => fixed.push(json!({"id": item.id, "title": item.title, "priority": item.priority, "fingerprint": fp})),
             "regressed" => regressed.push(json!({"id": item.id, "title": item.title, "priority": item.priority, "fingerprint": fp})),
+            "not_checked" => not_checked.push(json!({"id": item.id, "title": item.title, "priority": item.priority, "fingerprint": fp})),
             "ignored" => {}
             _ => remained.push(json!({"id": item.id, "title": item.title, "priority": item.priority, "fingerprint": fp})),
         }
@@ -1513,18 +2470,74 @@ pub fn compare_audits(
             "new": added.len(),
             "fixed": fixed.len(),
             "remained": remained.len(),
-            "regressed": regressed.len()
+            "regressed": regressed.len(),
+            "not_checked": not_checked.len()
         },
         "new": added,
         "fixed": fixed,
         "remained": remained,
-        "regressed": regressed
+        "regressed": regressed,
+        "not_checked": not_checked
     }))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn non_html_content_type_is_not_parsed_as_html() {
+        let result = FetchResult {
+            status: 200,
+            initial_status: 200,
+            final_url: "https://example.com/file.pdf".into(),
+            headers: vec![("content-type".into(), "application/pdf".into())],
+            body: b"%PDF-1.7".to_vec(),
+            elapsed_ms: 5,
+            truncated: false,
+            redirects: Vec::new(),
+        };
+        let facts =
+            analyze_fetch_result(&base_url(), "https://example.com/file.pdf", &result, false);
+        assert_eq!(facts.content_type, "application/pdf");
+        assert!(facts.title.is_none());
+        assert!(!is_html_content_type(&facts.content_type));
+    }
+
+    #[test]
+    fn scoped_audit_does_not_close_findings_from_unchecked_templates() {
+        let finding = Finding {
+            id: 1,
+            session_id: 1,
+            fingerprint: "meta_missing_description:site".into(),
+            check_id: "meta_missing_description".into(),
+            category: "meta".into(),
+            title: "Нет description".into(),
+            description: String::new(),
+            target: "/blog".into(),
+            evidence: json!({"templates": ["/blog"]}),
+            recommendation: String::new(),
+            priority: "important".into(),
+            assignees: vec![],
+            confidence: "confirmed".into(),
+            status: "open".into(),
+            first_audit_id: Some(1),
+            last_audit_id: Some(1),
+            created_at: String::new(),
+            updated_at: String::new(),
+            run_status: None,
+        };
+        let current: BTreeSet<String> = ["/catalog"].iter().map(|s| s.to_string()).collect();
+        let complete: BTreeSet<String> =
+            ["broken_internal_links".to_string()].into_iter().collect();
+        assert!(!can_close_finding(&finding, &current, &complete));
+        let current: BTreeSet<String> = ["/blog"].iter().map(|s| s.to_string()).collect();
+        assert!(can_close_finding(&finding, &current, &complete));
+    }
+
+    fn base_url() -> Url {
+        Url::parse("https://example.com/").unwrap()
+    }
 
     #[test]
     fn event_serializes() {

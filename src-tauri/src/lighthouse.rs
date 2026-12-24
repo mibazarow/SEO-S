@@ -183,6 +183,27 @@ fn summarize(report: &Value, url: &str, strategy: &str) -> Value {
 
     let seo_failures = failed_category_audits(report, "seo");
     let accessibility_failures = failed_category_audits(report, "accessibility");
+    let best_practices_failures = failed_category_audits(report, "best-practices");
+    let console_errors = report
+        .get("audits")
+        .and_then(|audits| audits.get("errors-in-console"))
+        .and_then(|audit| audit.get("details"))
+        .and_then(|details| details.get("items"))
+        .and_then(Value::as_array)
+        .map(|items| {
+            items
+                .iter()
+                .take(10)
+                .map(|item| {
+                    json!({
+                        "description": item.get("description").cloned().unwrap_or(Value::Null),
+                        "source": item.get("source").cloned().unwrap_or(Value::Null),
+                        "url": item.get("sourceLocation").and_then(|loc| loc.get("url")).cloned().unwrap_or(Value::Null)
+                    })
+                })
+                .collect::<Vec<_>>()
+        })
+        .unwrap_or_default();
     let lcp = audit_number(report, "largest-contentful-paint");
     let cls = audit_number(report, "cumulative-layout-shift");
     let tbt = audit_number(report, "total-blocking-time");
@@ -216,6 +237,8 @@ fn summarize(report: &Value, url: &str, strategy: &str) -> Value {
         "lab_passed": lab_passed,
         "seo_failures": seo_failures,
         "accessibility_failures": accessibility_failures,
+        "best_practices_failures": best_practices_failures,
+        "console_errors": console_errors,
         "performance_opportunities": opportunities,
         "note": "Локальный Lighthouse в Chromium: лабораторные метрики, без запросов к PageSpeed Insights и без отправки данных на серверы Google."
     })
@@ -260,7 +283,11 @@ pub async fn run(url: &str, strategy: &str, output: &Path) -> Result<Value, AppE
             .arg("--no-enable-error-reporting")
             .arg("--disable-full-page-screenshot")
             .arg("--max-wait-for-load=45000")
-            .arg("--chrome-flags=--headless --no-sandbox --disable-gpu --disable-dev-shm-usage");
+            .arg(if cfg!(target_os = "linux") {
+                "--chrome-flags=--headless --no-sandbox --disable-gpu --disable-dev-shm-usage"
+            } else {
+                "--chrome-flags=--headless --disable-gpu --disable-dev-shm-usage"
+            });
         if strategy == "desktop" {
             command.arg("--preset=desktop");
         } else {

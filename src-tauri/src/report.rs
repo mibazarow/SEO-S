@@ -105,9 +105,18 @@ fn status_label(status: &str) -> &'static str {
         "regressed" => "регресс",
         "still_open" => "осталось",
         "new" => "новое",
+        "not_checked" => "не проверялось",
         "ignored" => "исключено",
         _ => "",
     }
+}
+
+fn finding_is_active(finding: &Finding) -> bool {
+    finding.status != "ignored"
+        && !matches!(
+            finding.run_status.as_deref(),
+            Some("fixed" | "not_checked" | "ignored")
+        )
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -300,23 +309,21 @@ pub fn render_report_html(
     let html_escape = escape_html;
     let blocker = findings
         .iter()
-        .filter(|f| f.priority == "blocker" && f.status != "ignored")
+        .filter(|f| finding_is_active(f) && f.priority == "blocker")
         .count();
     let important = findings
         .iter()
-        .filter(|f| f.priority == "important" && f.status != "ignored")
+        .filter(|f| finding_is_active(f) && f.priority == "important")
         .count();
     let nice = findings
         .iter()
-        .filter(|f| f.priority == "nice_to_have" && f.status != "ignored")
+        .filter(|f| finding_is_active(f) && f.priority == "nice_to_have")
         .count();
-    let reaudit = audit.id > 1
-        || findings.iter().any(|f| {
-            matches!(
-                f.run_status.as_deref(),
-                Some("fixed" | "regressed" | "new" | "still_open")
-            )
-        });
+    let reaudit = coverage
+        .get("audit_run_number")
+        .and_then(Value::as_u64)
+        .map(|number| number > 1)
+        .unwrap_or(false);
     let started = audit
         .started_at
         .chars()
@@ -490,7 +497,7 @@ pub fn render_report_html(
     let total = blocker + important + nice;
     let mut top: Vec<&Finding> = findings
         .iter()
-        .filter(|finding| finding.status != "ignored")
+        .filter(|finding| finding_is_active(finding))
         .collect();
     top.sort_by_key(|finding| priority_rank(&finding.priority));
     top.truncate(5);
@@ -635,6 +642,98 @@ pub fn render_report_html(
             metric("tbt_ms")
         ));
     }
+    if let Some(lh) = coverage
+        .get("homepage_lighthouse_desktop")
+        .filter(|value| value.is_object())
+    {
+        let score = |key: &str| {
+            lh["scores"]
+                .get(key)
+                .and_then(Value::as_u64)
+                .map(|value| value.to_string())
+                .unwrap_or_else(|| "—".into())
+        };
+        html.push_str(&format!(
+            r#"<p class="templates"><b>Lighthouse (главная, desktop, локально):</b> Performance {}, Accessibility {}, Best Practices {}, SEO {}.</p>"#,
+            score("performance"),
+            score("accessibility"),
+            score("best_practices"),
+            score("seo")
+        ));
+    }
+    if let Some(items) = coverage
+        .get("template_lighthouse")
+        .and_then(Value::as_array)
+    {
+        for item in items.iter().take(5) {
+            let url = item["url"].as_str().unwrap_or("");
+            let score = |key: &str| {
+                item["scores"]
+                    .get(key)
+                    .and_then(Value::as_u64)
+                    .map(|value| value.to_string())
+                    .unwrap_or_else(|| "—".into())
+            };
+            html.push_str(&format!(
+                r#"<p class="templates"><b>Lighthouse (шаблон, mobile, локально):</b> {} — Performance {}, SEO {}.</p>"#,
+                html_escape(url),
+                score("performance"),
+                score("seo")
+            ));
+        }
+    }
+    if let Some(checks) = coverage.get("checks").and_then(Value::as_array) {
+        let incomplete: Vec<String> = checks
+            .iter()
+            .filter(|item| matches!(item["status"].as_str(), Some("partial" | "not_checked")))
+            .map(|item| {
+                let label = item["label"].as_str().unwrap_or("");
+                let status = item["status"].as_str().unwrap_or("");
+                let note = item["note"].as_str().unwrap_or("");
+                if note.is_empty() {
+                    format!(
+                        "{}: {}",
+                        label,
+                        if status == "partial" {
+                            "частично"
+                        } else {
+                            "не проверялось"
+                        }
+                    )
+                } else {
+                    format!(
+                        "{}: {} ({})",
+                        label,
+                        if status == "partial" {
+                            "частично"
+                        } else {
+                            "не проверялось"
+                        },
+                        note
+                    )
+                }
+            })
+            .collect();
+        if !incomplete.is_empty() {
+            html.push_str(&format!(
+                r#"<p class="templates"><b>Ограничения проверки:</b> {}</p>"#,
+                html_escape(&incomplete.join("; "))
+            ));
+        }
+    }
+    if let Some(warnings) = coverage.get("warnings").and_then(Value::as_array) {
+        let list: Vec<String> = warnings
+            .iter()
+            .filter_map(|item| item.as_str().map(html_escape))
+            .take(12)
+            .collect();
+        if !list.is_empty() {
+            html.push_str(&format!(
+                r#"<p class="templates"><b>Предупреждения:</b> {}</p>"#,
+                list.join("; ")
+            ));
+        }
+    }
     if coverage
         .get("full_scan")
         .and_then(Value::as_bool)
@@ -693,7 +792,7 @@ pub fn render_report_html(
         ),
     ];
     for item in findings {
-        if item.status == "ignored" {
+        if !finding_is_active(item) {
             continue;
         }
         let section = finding_section(item);
@@ -726,7 +825,10 @@ pub fn render_report_html(
         html.push_str("</section>");
     }
 
-    let changes: Vec<&Finding> = findings.iter().filter(|f| f.run_status.is_some()).collect();
+    let changes: Vec<&Finding> = findings
+        .iter()
+        .filter(|f| f.run_status.is_some() && f.status != "ignored")
+        .collect();
     if !changes.is_empty() {
         html.push_str(&format!(
             r#"<section class="section"><div class="section-head"><h2>Статусы находок</h2><span class="section-count">Находок: {}</span></div><ul class="status-list">"#,
@@ -778,7 +880,10 @@ pub fn generate_report(
 ) -> Result<DocumentRow, AppError> {
     let session = store.get_session(session_id)?;
     let audit = store.get_audit(audit_id)?;
-    let findings = store.list_findings(session_id, Some(audit_id), None)?;
+    if audit.session_id != session_id {
+        return Err(AppError::State("аудит не относится к сессии".into()));
+    }
+    let findings = store.findings_for_run(audit_id)?;
     let coverage = audit.coverage.clone().unwrap_or(Value::Null);
     let html = render_report_html(&session, &audit, &coverage, &findings, is_final);
     let reports_dir = workarea.audit_dir(session_id, audit_id).join("reports");

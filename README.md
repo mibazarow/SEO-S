@@ -25,16 +25,16 @@
 кому исправить, и готовит аккуратный PDF-отчёт.
 
 [![Сайт](https://img.shields.io/badge/сайт-bazarow.ru-informational?style=flat-square&logo=safari&logoColor=white)](https://bazarow.ru/)
-[![Версия](https://img.shields.io/badge/версия-1.0.0-blue?style=flat-square)](#)
+[![Версия](https://img.shields.io/badge/версия-1.2.0-blue?style=flat-square)](#)
 
-Версия: **1.0.0** · Платформы: macOS и Windows · Интерфейс: русский · Сайт автора: [bazarow.ru](https://bazarow.ru/)
+Версия: **1.2.0** · Платформы: macOS и Windows · Интерфейс: русский · Сайт автора: [bazarow.ru](https://bazarow.ru/)
 
 ## Скачать
 
 Готовые сборки — в разделе [Releases](https://github.com/mibazarow/SEO-S/releases/latest):
 
-- **macOS (Apple Silicon):** [SEO-S_1.0.0_aarch64.dmg](https://github.com/mibazarow/SEO-S/releases/download/v1.0.0/SEO-S_1.0.0_aarch64.dmg)
-- **Windows 10/11 (x64):** [SEO-S_1.0.0_x64-setup.exe](https://github.com/mibazarow/SEO-S/releases/download/v1.0.0/SEO-S_1.0.0_x64-setup.exe)
+- **macOS (Apple Silicon):** [SEO-S_1.2.0_aarch64.dmg](https://github.com/mibazarow/SEO-S/releases/download/v1.2.0/SEO-S_1.2.0_aarch64.dmg)
+- **Windows 10/11 (x64):** [SEO-S_1.2.0_x64-setup.exe](https://github.com/mibazarow/SEO-S/releases/download/v1.2.0/SEO-S_1.2.0_x64-setup.exe)
 
 ![Диалог с агентом после завершения аудита](docs/screenshots/01-chat.png)
 
@@ -63,9 +63,14 @@ SEO-специалиста и владельца сайта: агент сам �
   контент, перелинковка, дубли, соответствие поисковым интентам.
 - Проверка структурированных данных: валидность JSON-LD и полнота полей.
 - Проверка ссылок, hreflang, soft-404 и доступности языковых версий.
-- Локальный Lighthouse через встроенный Chromium: Performance, Accessibility,
-  Best Practices, SEO, LCP, CLS, TBT и список возможностей ускорения. Без
-  запросов к серверам Google и PageSpeed Insights.
+- Проверки редиректов и цепочек, canonical (self, несколько тегов, цели),
+  robots.txt с учётом правил обхода, sitemap (статусы, редиректы, noindex,
+  orphan-страницы), битых ресурсов и внешних ссылок, mixed content и
+  security-заголовков.
+- Локальный Lighthouse через встроенный Chromium: главная (mobile и desktop)
+  и ключевой шаблон; Performance, Accessibility, Best Practices, SEO, LCP,
+  CLS, TBT, ошибки консоли и список возможностей ускорения. Без запросов к
+  серверам Google и PageSpeed Insights.
 
 ### ИИ-агент, который объясняет и доводит до отчёта
 
@@ -77,6 +82,8 @@ SEO-специалиста и владельца сайта: агент сам �
   список страниц, где её видно.
 - Собирает итоговый PDF: где проблема, что не так и как исправить, с
   приоритетами, ответственными и кликабельными ссылками.
+- Показывает матрицу покрытия проверок и честно помечает то, что не удалось
+  проверить; при переанализе не закрывает находки, которые не проверялись.
 - Умеет работать с защищёнными сайтами: в поставку встроены Chromium и
   Scrapling, а также инструменты для сложных страниц с JS и антибот-защитой.
 
@@ -89,6 +96,8 @@ SEO-специалиста и владельца сайта: агент сам �
   выводы и ограничения обхода сохраняются.
 - 172 встроенных SEO-скилла: технический аудит, контент, Яндекс, e-commerce,
   AI-поиск, скорость, отчёты и другие направления.
+- Вкладка «Находки»: история прогонов, фильтры по статусам, смена статуса
+  находки и экспорт списка в CSV или JSON.
 
 ### Чат, документы и приватность
 

@@ -26,6 +26,39 @@ fn store(state: &State<'_, AppState>) -> Arc<Store> {
 }
 
 #[tauri::command]
+pub fn open_external(url: String) -> Result<(), AppError> {
+    const ALLOWED: &[&str] = &[
+        "https://bazarow.ru/",
+        "https://www.donationalerts.com/r/bazarow_ru",
+    ];
+    let target = url.trim();
+    if !ALLOWED.contains(&target) {
+        return Err(AppError::State("ссылка не разрешена".into()));
+    }
+    #[cfg(target_os = "macos")]
+    let mut command = std::process::Command::new("open");
+    #[cfg(target_os = "windows")]
+    let mut command = {
+        let mut cmd = std::process::Command::new("cmd");
+        cmd.args(["/C", "start", "", target]);
+        cmd
+    };
+    #[cfg(all(not(target_os = "macos"), not(target_os = "windows")))]
+    let mut command = std::process::Command::new("xdg-open");
+    #[cfg(target_os = "macos")]
+    command.arg(target);
+    #[cfg(all(not(target_os = "macos"), not(target_os = "windows")))]
+    command.arg(target);
+    #[cfg(target_os = "windows")]
+    let _ = target;
+    #[cfg(not(target_os = "windows"))]
+    command.spawn()?;
+    #[cfg(target_os = "windows")]
+    command.spawn()?;
+    Ok(())
+}
+
+#[tauri::command]
 pub fn workspace_status(state: State<'_, AppState>) -> Result<Value, AppError> {
     let workarea = workarea(&state);
     let store = store(&state);
@@ -328,12 +361,95 @@ pub fn findings_list(
 }
 
 #[tauri::command]
+pub fn audit_findings(
+    state: State<'_, AppState>,
+    session_id: i64,
+    audit_id: i64,
+) -> Result<Vec<Finding>, AppError> {
+    let store = store(&state);
+    let audit = store.get_audit(audit_id)?;
+    if audit.session_id != session_id {
+        return Err(AppError::State("аудит не относится к сессии".into()));
+    }
+    store.findings_for_run(audit_id)
+}
+
+#[tauri::command]
+pub fn export_findings(
+    state: State<'_, AppState>,
+    session_id: i64,
+    audit_id: i64,
+    format: String,
+) -> Result<Value, AppError> {
+    let workarea = workarea(&state);
+    let store = store(&state);
+    let audit = store.get_audit(audit_id)?;
+    if audit.session_id != session_id {
+        return Err(AppError::State("аудит не относится к сессии".into()));
+    }
+    let findings = store.findings_for_run(audit_id)?;
+    let format = if format.eq_ignore_ascii_case("json") {
+        "json"
+    } else {
+        "csv"
+    };
+    let content = if format == "json" {
+        serde_json::to_string_pretty(&findings)?
+    } else {
+        let mut out = String::from(
+            "id,priority,status,run_status,category,title,target,recommendation,assignees\n",
+        );
+        for item in &findings {
+            let cells = [
+                item.id.to_string(),
+                item.priority.clone(),
+                item.status.clone(),
+                item.run_status.clone().unwrap_or_default(),
+                item.category.clone(),
+                item.title.clone(),
+                item.target.clone(),
+                item.recommendation.clone(),
+                item.assignees.join("; "),
+            ];
+            let row: Vec<String> = cells
+                .into_iter()
+                .map(|cell| format!("\"{}\"", cell.replace('"', "\"\"")))
+                .collect();
+            out.push_str(&row.join(","));
+            out.push('\n');
+        }
+        out
+    };
+    let dir = workarea.session_dir(session_id).join("exports");
+    fs::create_dir_all(&dir)?;
+    let path = dir.join(format!("findings-{audit_id}.{format}"));
+    fs::write(&path, content)?;
+    Ok(json!({
+        "path": path.to_string_lossy(),
+        "count": findings.len(),
+        "format": format
+    }))
+}
+
+#[tauri::command]
 pub fn finding_set_status(
     state: State<'_, AppState>,
     id: i64,
     status: String,
 ) -> Result<Finding, AppError> {
-    store(&state).set_finding_status(id, &status)
+    let store = store(&state);
+    let finding = store.get_finding(id)?;
+    let updated = store.set_finding_status(id, &status)?;
+    if let Some(audit) = store.latest_audit(finding.session_id)? {
+        let run_status = match status.as_str() {
+            "fixed" => "fixed",
+            "ignored" => "ignored",
+            "open" if finding.status == "fixed" => "regressed",
+            _ => "still_open",
+        };
+        let _ = store.set_finding_run(id, audit.id, run_status);
+    }
+    Ok(updated)
 }
 
 #[tauri::command]

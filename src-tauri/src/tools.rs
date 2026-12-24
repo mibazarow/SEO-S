@@ -638,7 +638,9 @@ async fn execute_inner(
             let data = json!({
                 "url": url,
                 "status": result.status,
+                "initial_status": result.initial_status,
                 "final_url": result.final_url,
+                "redirects": result.redirects,
                 "elapsed_ms": result.elapsed_ms,
                 "headers": result.headers.iter().take(25).collect::<Vec<_>>(),
                 "truncated": result.truncated,
@@ -694,15 +696,17 @@ async fn execute_inner(
                 )
             } else {
                 let (result, _) = fetch_html(&url, 25, 5 * 1024 * 1024).await?;
-                analyze_html(
-                    &base,
-                    &url,
-                    &result.final_url,
-                    result.status,
-                    &result.text_lossy(),
-                    result.elapsed_ms,
-                    false,
-                )
+                let mut facts = crate::audit::analyze_fetch_result(&base, &url, &result, false);
+                let x_robots: Vec<String> = result
+                    .headers
+                    .iter()
+                    .filter(|(key, _)| key.eq_ignore_ascii_case("x-robots-tag"))
+                    .map(|(_, value)| value.to_lowercase())
+                    .collect();
+                if !x_robots.is_empty() {
+                    facts.x_robots_tag = Some(x_robots.join(" "));
+                }
+                facts
             };
             facts.internal_links.truncate(40);
             facts.external_links.truncate(20);
@@ -738,7 +742,9 @@ async fn execute_inner(
                         "url": url,
                         "host": host,
                         "status": result.status,
+                        "initial_status": result.initial_status,
                         "final_url": result.final_url,
+                        "redirects": result.redirects,
                         "elapsed_ms": result.elapsed_ms,
                         "https": result.final_url.starts_with("https://"),
                         "headers": headers
@@ -801,6 +807,46 @@ async fn execute_inner(
                     if let Ok(parsed) = Url::parse(&link) {
                         if same_site(&site_root, &parsed) {
                             urls.entry(parsed.to_string()).or_insert(parsed);
+                        }
+                    }
+                }
+            }
+            if urls.len() < 60 {
+                let mut queue: Vec<Url> = urls.values().cloned().collect();
+                let mut fetched = 0usize;
+                let mut index = 0usize;
+                while index < queue.len() && fetched < 8 && urls.len() < 300 {
+                    let url = queue[index].clone();
+                    index += 1;
+                    if url == site_root {
+                        continue;
+                    }
+                    let Ok((result, _)) = fetch_html(url.as_str(), 15, 1024 * 1024).await else {
+                        continue;
+                    };
+                    fetched += 1;
+                    if result.status >= 400 {
+                        continue;
+                    }
+                    let facts = crate::audit::analyze_fetch_result(
+                        &site_root,
+                        url.as_str(),
+                        &result,
+                        false,
+                    );
+                    for link in facts.internal_links {
+                        if let Ok(parsed) = Url::parse(&link) {
+                            if same_site(&site_root, &parsed) {
+                                let key = parsed.to_string();
+                                if let std::collections::btree_map::Entry::Vacant(entry) =
+                                    urls.entry(key)
+                                {
+                                    if queue.len() < 300 {
+                                        queue.push(parsed.clone());
+                                    }
+                                    entry.insert(parsed);
+                                }
+                            }
                         }
                     }
                 }
@@ -982,14 +1028,28 @@ async fn execute_inner(
                         "images_no_alt": facts.get("images_no_alt"),
                         "has_og": facts.get("has_og"),
                         "has_twitter": facts.get("has_twitter"),
+                        "title_count": facts.get("title_count"),
+                        "description_count": facts.get("description_count"),
+                        "canonical_count": facts.get("canonical_count"),
+                        "heading_order_issues": facts.get("heading_order_issues"),
+                        "empty_headings": facts.get("empty_headings"),
+                        "images_without_dimensions": facts.get("images_without_dimensions"),
+                        "images_legacy_format": facts.get("images_legacy_format"),
+                        "mixed_content": facts.get("mixed_content"),
+                        "internal_nofollow": facts.get("internal_nofollow"),
+                        "empty_anchors": facts.get("empty_anchors"),
+                        "redirects": facts.get("redirects"),
+                        "initial_status": facts.get("initial_status"),
                         "jsonld_count": facts.get("jsonld_count"),
                         "jsonld_invalid": facts.get("jsonld_invalid"),
                         "jsonld_types": facts.get("jsonld_types"),
                         "jsonld_issues": facts.get("jsonld_issues"),
                         "microdata_count": facts.get("microdata_count"),
                         "microdata_types": facts.get("microdata_types"),
+                        "microdata_issues": facts.get("microdata_issues"),
                         "rdfa_count": facts.get("rdfa_count"),
                         "rdfa_types": facts.get("rdfa_types"),
+                        "rdfa_issues": facts.get("rdfa_issues"),
                         "structured_data_types": facts.get("structured_data_types"),
                         "structured_data_formats": facts.get("structured_data_formats"),
                         "hreflang": facts.get("hreflang"),
@@ -1125,11 +1185,24 @@ async fn execute_inner(
                 .find_finding_by_fingerprint(ctx.session_id, &new.fingerprint)?
             {
                 ctx.store.update_finding_seen(existing.id, audit_id, &new)?;
+                if audit_id > 0 {
+                    let run_status = match existing.status.as_str() {
+                        "ignored" => "ignored",
+                        "fixed" => {
+                            let _ = ctx.store.set_finding_status(existing.id, "open");
+                            "regressed"
+                        }
+                        _ => "still_open",
+                    };
+                    let _ = ctx.store.set_finding_run(existing.id, audit_id, run_status);
+                }
                 let updated = ctx.store.get_finding(existing.id)?;
                 return Ok(ToolOutcome::ok(serde_json::to_value(&updated)?));
             }
             let saved = ctx.store.insert_finding(ctx.session_id, audit_id, &new)?;
-            let _ = ctx.store.set_finding_run(saved.id, audit_id, "new");
+            if audit_id > 0 {
+                let _ = ctx.store.set_finding_run(saved.id, audit_id, "new");
+            }
             Ok(ToolOutcome::ok(serde_json::to_value(&saved)?))
         }
         "issue_update" => {
@@ -1176,10 +1249,33 @@ async fn execute_inner(
                     .unwrap_or(&finding.confidence)
                     .to_string(),
             };
-            ctx.store
-                .update_finding_seen(id, finding.last_audit_id.unwrap_or(0), &new)?;
-            if let Some(status) = str_arg(&args, "status") {
+            let latest_audit = ctx
+                .store
+                .latest_audit(ctx.session_id)?
+                .map(|audit| audit.id)
+                .unwrap_or(0);
+            let audit_id = if latest_audit > 0 {
+                latest_audit
+            } else {
+                finding.last_audit_id.unwrap_or(0)
+            };
+            ctx.store.update_finding_seen(id, audit_id, &new)?;
+            let requested_status = str_arg(&args, "status").map(str::to_string);
+            if let Some(status) = requested_status.as_deref() {
                 ctx.store.set_finding_status(id, status)?;
+            }
+            if latest_audit > 0 {
+                let final_status = requested_status
+                    .as_deref()
+                    .unwrap_or(finding.status.as_str());
+                let run_status = match final_status {
+                    "fixed" => "fixed",
+                    "ignored" => "ignored",
+                    "open" if finding.status == "fixed" => "regressed",
+                    "open" => "still_open",
+                    _ => "still_open",
+                };
+                let _ = ctx.store.set_finding_run(id, latest_audit, run_status);
             }
             let updated = ctx.store.get_finding(id)?;
             Ok(ToolOutcome::ok(serde_json::to_value(&updated)?))
@@ -1200,12 +1296,25 @@ async fn execute_inner(
         "issue_mark" => {
             let id = int_arg(&args, "id").ok_or_else(|| AppError::Tool("нужен id".into()))?;
             let status = require_str(&args, "status")?;
+            let previous = ctx.store.get_finding(id)?;
             let updated = ctx.store.set_finding_status(id, &status)?;
+            if let Some(audit) = ctx.store.latest_audit(ctx.session_id)? {
+                let run_status = match status.as_str() {
+                    "fixed" => "fixed",
+                    "ignored" => "ignored",
+                    _ if previous.status == "fixed" => "regressed",
+                    _ => "still_open",
+                };
+                let _ = ctx.store.set_finding_run(id, audit.id, run_status);
+            }
             Ok(ToolOutcome::ok(serde_json::to_value(&updated)?))
         }
         "issue_ignore" => {
             let id = int_arg(&args, "id").ok_or_else(|| AppError::Tool("нужен id".into()))?;
             let updated = ctx.store.set_finding_status(id, "ignored")?;
+            if let Some(audit) = ctx.store.latest_audit(ctx.session_id)? {
+                let _ = ctx.store.set_finding_run(id, audit.id, "ignored");
+            }
             Ok(ToolOutcome::ok(serde_json::to_value(&updated)?))
         }
         "report_generate" => {
@@ -1217,6 +1326,10 @@ async fn execute_inner(
                     .map(|audit| audit.id)
                     .ok_or_else(|| AppError::Tool("аудита ещё нет".into()))?,
             };
+            let audit_row = ctx.store.get_audit(audit_id)?;
+            if audit_row.session_id != ctx.session_id {
+                return Err(AppError::Tool("аудит не относится к текущей сессии".into()));
+            }
             let workarea = ctx.workarea.clone();
             let store = ctx.store.clone();
             let session_id = ctx.session_id;
@@ -1232,10 +1345,35 @@ async fn execute_inner(
             let document_id = int_arg(&args, "document_id")
                 .ok_or_else(|| AppError::Tool("нужен document_id".into()))?;
             let doc = ctx.store.get_document(document_id)?;
+            if doc.session_id != ctx.session_id {
+                return Err(AppError::Tool("документ не относится к этой сессии".into()));
+            }
             let source = std::path::PathBuf::from(&doc.path);
+            let default_dir = report::default_save_dir(&ctx.workarea);
             let target = match str_arg(&args, "target_dir") {
                 Some(dir) if !dir.trim().is_empty() => {
-                    let path = std::path::PathBuf::from(dir);
+                    let path = std::path::PathBuf::from(dir.trim());
+                    if path
+                        .components()
+                        .any(|c| matches!(c, std::path::Component::ParentDir))
+                        || !path.is_absolute()
+                    {
+                        return Err(AppError::Tool(
+                            "target_dir должен быть абсолютным путём без ..".into(),
+                        ));
+                    }
+                    let mut allowed = vec![ctx.workarea.root().to_path_buf(), default_dir.clone()];
+                    if let Some(home) = dirs::home_dir() {
+                        for sub in ["Desktop", "Documents", "Downloads"] {
+                            allowed.push(home.join(sub));
+                        }
+                    }
+                    if !allowed.iter().any(|root| path.starts_with(root)) {
+                        return Err(AppError::Tool(
+                            "сохранять можно только в рабочую область, на Рабочий стол, в Документы или Загрузки"
+                                .into(),
+                        ));
+                    }
                     if path.is_dir() || dir.ends_with('/') || dir.ends_with('\\') {
                         let name = source
                             .file_name()
@@ -1246,7 +1384,7 @@ async fn execute_inner(
                         path
                     }
                 }
-                _ => report::default_save_dir(&ctx.workarea).join(
+                _ => default_dir.join(
                     source
                         .file_name()
                         .map(|n| n.to_string_lossy().to_string())

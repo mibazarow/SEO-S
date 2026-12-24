@@ -200,5 +200,15 @@ fn write_private(path: &Path, content: &str) -> Result<(), AppError> {
         use std::os::unix::fs::PermissionsExt;
         fs::set_permissions(path, fs::Permissions::from_mode(0o600))?;
     }
+    #[cfg(windows)]
+    {
+        if let Ok(user) = std::env::var("USERNAME") {
+            let _ = std::process::Command::new("icacls")
+                .arg(path)
+                .args(["/inheritance:r", "/grant:r"])
+                .arg(format!("{user}:F"))
+                .output();
+        }
+    }
     Ok(())
 }
