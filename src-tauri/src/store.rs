@@ -8,7 +8,15 @@ use serde_json::Value;
 
 use crate::error::AppError;
 
-pub const SCHEMA_VERSION: i64 = 2;
+pub const SCHEMA_VERSION: i64 = 3;
+
+const SESSION_SELECT: &str =
+    "SELECT s.id, s.title, s.domain, s.start_url, s.created_at, s.updated_at,
+    (SELECT status FROM audit a WHERE a.session_id = s.id ORDER BY a.id DESC LIMIT 1),
+    (SELECT started_at FROM audit a WHERE a.session_id = s.id ORDER BY a.id DESC LIMIT 1),
+    (SELECT COUNT(*) FROM finding f WHERE f.session_id = s.id AND f.status = 'open'),
+    s.excluded_sections
+ FROM session s";
 
 pub fn now_iso() -> String {
     time::OffsetDateTime::now_utc()
@@ -30,6 +38,8 @@ pub struct Session {
     pub last_audit_at: Option<String>,
     #[serde(default)]
     pub open_findings: i64,
+    #[serde(default)]
+    pub excluded_sections: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -289,32 +299,33 @@ impl Store {
 
     pub fn get_session(&self, id: i64) -> Result<Session, AppError> {
         let conn = self.lock()?;
-        conn.query_row(
-            "SELECT s.id, s.title, s.domain, s.start_url, s.created_at, s.updated_at,
-                (SELECT status FROM audit a WHERE a.session_id = s.id ORDER BY a.id DESC LIMIT 1),
-                (SELECT started_at FROM audit a WHERE a.session_id = s.id ORDER BY a.id DESC LIMIT 1),
-                (SELECT COUNT(*) FROM finding f WHERE f.session_id = s.id AND f.status = 'open')
-             FROM session s WHERE s.id = ?1",
-            [id],
-            map_session,
-        )
-        .optional()?
-        .ok_or_else(|| AppError::State(format!("сессия {id} не найдена")))
+        let sql = format!("{SESSION_SELECT} WHERE s.id = ?1");
+        conn.query_row(&sql, [id], map_session)
+            .optional()?
+            .ok_or_else(|| AppError::State(format!("сессия {id} не найдена")))
     }
 
     pub fn list_sessions(&self) -> Result<Vec<Session>, AppError> {
         let conn = self.lock()?;
-        let mut stmt = conn.prepare(
-            "SELECT s.id, s.title, s.domain, s.start_url, s.created_at, s.updated_at,
-                (SELECT status FROM audit a WHERE a.session_id = s.id ORDER BY a.id DESC LIMIT 1),
-                (SELECT started_at FROM audit a WHERE a.session_id = s.id ORDER BY a.id DESC LIMIT 1),
-                (SELECT COUNT(*) FROM finding f WHERE f.session_id = s.id AND f.status = 'open')
-             FROM session s ORDER BY s.updated_at DESC, s.id DESC",
-        )?;
+        let sql = format!("{SESSION_SELECT} ORDER BY s.updated_at DESC, s.id DESC");
+        let mut stmt = conn.prepare(&sql)?;
         let rows = stmt
             .query_map([], map_session)?
             .collect::<Result<Vec<_>, _>>()?;
         Ok(rows)
+    }
+
+    pub fn set_session_excluded_sections(
+        &self,
+        id: i64,
+        sections: &[String],
+    ) -> Result<(), AppError> {
+        let encoded = serde_json::to_string(sections)?;
+        self.lock()?.execute(
+            "UPDATE session SET excluded_sections = ?1, updated_at = ?2 WHERE id = ?3",
+            params![encoded, now_iso(), id],
+        )?;
+        Ok(())
     }
 
     pub fn rename_session(&self, id: i64, title: &str) -> Result<Session, AppError> {
@@ -1340,6 +1351,14 @@ fn migrate(conn: &mut Connection) -> Result<(), AppError> {
         )?;
         tx.commit()?;
     }
+    if version < 3 {
+        let tx = conn.transaction()?;
+        tx.execute_batch(
+            "ALTER TABLE session ADD COLUMN excluded_sections TEXT NOT NULL DEFAULT '[]';
+             PRAGMA user_version = 3;",
+        )?;
+        tx.commit()?;
+    }
     Ok(())
 }
 
@@ -1354,6 +1373,10 @@ fn map_session(row: &Row<'_>) -> rusqlite::Result<Session> {
         last_audit_status: row.get(6)?,
         last_audit_at: row.get(7)?,
         open_findings: row.get(8)?,
+        excluded_sections: row
+            .get::<_, Option<String>>(9)?
+            .and_then(|raw| serde_json::from_str(&raw).ok())
+            .unwrap_or_default(),
     })
 }
 
@@ -1510,6 +1533,14 @@ mod tests {
         let session = store
             .create_session("example.com", "example.com", "https://example.com")
             .unwrap();
+        assert!(session.excluded_sections.is_empty());
+        store
+            .set_session_excluded_sections(session.id, &["/catalog".into()])
+            .unwrap();
+        assert_eq!(
+            store.get_session(session.id).unwrap().excluded_sections,
+            vec!["/catalog".to_string()]
+        );
         let audit = store.create_audit(session.id).unwrap();
         let finding = NewFinding {
             fingerprint: "meta:dup:/product/*".into(),
@@ -1573,6 +1604,11 @@ mod tests {
                     audit_id INTEGER, kind TEXT NOT NULL, format TEXT NOT NULL DEFAULT 'pdf',
                     title TEXT NOT NULL, path TEXT NOT NULL, created_at TEXT NOT NULL
                  );
+                 CREATE TABLE session (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    title TEXT NOT NULL, domain TEXT NOT NULL, start_url TEXT NOT NULL,
+                    created_at TEXT NOT NULL, updated_at TEXT NOT NULL
+                 );
                  CREATE TABLE message (
                     id INTEGER PRIMARY KEY AUTOINCREMENT, session_id INTEGER NOT NULL,
                     role TEXT NOT NULL, content TEXT NOT NULL DEFAULT '',
@@ -1584,7 +1620,7 @@ mod tests {
             .unwrap();
         }
         let store = Store::open(&db, &dir.join("backups")).unwrap();
-        assert_eq!(store.schema_version().unwrap(), 2);
+        assert_eq!(store.schema_version().unwrap(), 3);
         let doc = store
             .add_uploaded_document(1, "txt", "a.txt", "/tmp/a.txt", "текст")
             .unwrap();

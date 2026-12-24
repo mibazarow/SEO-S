@@ -1,5 +1,4 @@
 use std::collections::{BTreeMap, BTreeSet};
-use std::time::Duration;
 
 use reqwest::Url;
 use scraper::{Html, Selector};
@@ -39,6 +38,8 @@ pub struct PageFacts {
     pub title: Option<String>,
     pub meta_description: Option<String>,
     pub meta_robots: Option<String>,
+    #[serde(default)]
+    pub x_robots_tag: Option<String>,
     pub canonical: Option<String>,
     pub lang: Option<String>,
     pub viewport: bool,
@@ -57,6 +58,8 @@ pub struct PageFacts {
     pub jsonld_count: usize,
     pub jsonld_invalid: usize,
     pub jsonld_types: Vec<String>,
+    #[serde(default)]
+    pub jsonld_issues: Vec<String>,
     pub hreflang: Vec<(String, String)>,
     pub has_analytics: bool,
     pub js_heavy: bool,
@@ -106,10 +109,14 @@ pub fn analyze_html(
         .and_then(|selector| document.select(&selector).next())
         .and_then(|element| element.value().attr("content"))
         .map(collapse_ws);
-    let meta_robots = select("meta[name='robots'], meta[name='googlebot']")
-        .and_then(|selector| document.select(&selector).next())
-        .and_then(|element| element.value().attr("content"))
-        .map(|value| value.to_lowercase());
+    let meta_robots = select("meta[name='robots'], meta[name='googlebot']").and_then(|selector| {
+        let values: Vec<String> = document
+            .select(&selector)
+            .filter_map(|element| element.value().attr("content"))
+            .map(|value| value.to_lowercase())
+            .collect();
+        (!values.is_empty()).then(|| values.join(" "))
+    });
     let canonical = select("link[rel='canonical']")
         .and_then(|selector| document.select(&selector).next())
         .and_then(|element| element.value().attr("href"))
@@ -138,13 +145,36 @@ pub fn analyze_html(
         .map(|selector| document.select(selector).count())
         .unwrap_or(0);
 
-    let body_text = select("body")
-        .and_then(|selector| document.select(&selector).next())
-        .map(|element| collapse_ws(&element.text().collect::<Vec<_>>().join(" ")))
-        .unwrap_or_default();
+    // Видимый текст: не считаем код скриптов/стилей и скрытые блоки контентом.
+    let mut raw_text = String::new();
+    if let Some(selector) = select("body") {
+        if let Some(body) = document.select(&selector).next() {
+            for node in body.descendants() {
+                let Some(text) = node.value().as_text() else {
+                    continue;
+                };
+                let hidden = node.ancestors().any(|parent| {
+                    parent.value().as_element().is_some_and(|element| {
+                        matches!(
+                            element.name(),
+                            "script" | "style" | "noscript" | "template" | "svg"
+                        ) || element.attr("hidden").is_some()
+                    })
+                });
+                if hidden {
+                    continue;
+                }
+                if !raw_text.is_empty() {
+                    raw_text.push(' ');
+                }
+                raw_text.push_str(text);
+            }
+        }
+    }
+    let body_text = collapse_ws(&raw_text);
     let word_count = body_text.split_whitespace().count();
     let text_len = body_text.chars().count();
-    let text_sample: String = body_text.chars().take(1200).collect();
+    let text_sample: String = body_text.chars().take(6000).collect();
 
     let mut internal_links = Vec::new();
     let mut external_links = Vec::new();
@@ -174,8 +204,8 @@ pub fn analyze_html(
     if let Some(selector) = select("img") {
         for element in document.select(&selector) {
             images_total += 1;
-            let alt = element.value().attr("alt").map(str::trim).unwrap_or("");
-            if alt.is_empty() {
+            // alt="" — осознанная декоративная картинка; проблема только без атрибута alt.
+            if element.value().attr("alt").is_none() {
                 images_no_alt += 1;
             }
         }
@@ -203,12 +233,16 @@ pub fn analyze_html(
     let mut jsonld_count = 0;
     let mut jsonld_invalid = 0;
     let mut jsonld_types = Vec::new();
+    let mut jsonld_issues = Vec::new();
     if let Some(selector) = select("script[type='application/ld+json']") {
         for element in document.select(&selector) {
             jsonld_count += 1;
             let raw = element.text().collect::<Vec<_>>().join("");
             match serde_json::from_str::<Value>(&raw) {
-                Ok(value) => collect_jsonld_types(&value, &mut jsonld_types),
+                Ok(value) => {
+                    collect_jsonld_types(&value, &mut jsonld_types);
+                    collect_jsonld_issues(&value, &mut jsonld_issues);
+                }
                 Err(_) => jsonld_invalid += 1,
             }
         }
@@ -265,6 +299,7 @@ pub fn analyze_html(
         title,
         meta_description,
         meta_robots,
+        x_robots_tag: None,
         canonical,
         lang,
         viewport,
@@ -283,11 +318,264 @@ pub fn analyze_html(
         jsonld_count,
         jsonld_invalid,
         jsonld_types,
+        jsonld_issues,
         hreflang,
         has_analytics,
         js_heavy,
         rendered,
     }
+}
+
+fn object_types(map: &serde_json::Map<String, Value>) -> Vec<String> {
+    match map.get("@type") {
+        Some(Value::String(text)) => vec![text.clone()],
+        Some(Value::Array(items)) => items
+            .iter()
+            .filter_map(Value::as_str)
+            .map(str::to_string)
+            .collect(),
+        _ => Vec::new(),
+    }
+}
+
+fn has_any_field(map: &serde_json::Map<String, Value>, fields: &[&str]) -> bool {
+    fields.iter().any(|field| {
+        map.get(*field).is_some_and(|value| {
+            !value.is_null()
+                && !matches!(value, Value::String(text) if text.trim().is_empty())
+                && !matches!(value, Value::Array(items) if items.is_empty())
+        })
+    })
+}
+
+/// Проверяет обязательные и рекомендованные поля популярных типов JSON-LD.
+fn collect_jsonld_issues(value: &Value, out: &mut Vec<String>) {
+    match value {
+        Value::Array(items) => {
+            for item in items {
+                collect_jsonld_issues(item, out);
+            }
+        }
+        Value::Object(map) => {
+            for kind in object_types(map) {
+                let missing: Vec<&str> = match kind.as_str() {
+                    "Product" => {
+                        let mut fields = Vec::new();
+                        if !has_any_field(map, &["name"]) {
+                            fields.push("name");
+                        }
+                        if !has_any_field(map, &["offers", "review", "aggregateRating"]) {
+                            fields.push("offers/review/aggregateRating");
+                        }
+                        fields
+                    }
+                    "Offer" => {
+                        let mut fields = Vec::new();
+                        if !has_any_field(map, &["price", "priceSpecification"]) {
+                            fields.push("price");
+                        }
+                        if !has_any_field(map, &["priceCurrency"]) {
+                            fields.push("priceCurrency");
+                        }
+                        fields
+                    }
+                    "AggregateOffer" => {
+                        let mut fields = Vec::new();
+                        if !has_any_field(map, &["lowPrice"]) {
+                            fields.push("lowPrice");
+                        }
+                        if !has_any_field(map, &["priceCurrency"]) {
+                            fields.push("priceCurrency");
+                        }
+                        fields
+                    }
+                    "Article" | "BlogPosting" | "NewsArticle" => {
+                        let mut fields = Vec::new();
+                        if !has_any_field(map, &["headline", "name"]) {
+                            fields.push("headline");
+                        }
+                        if !has_any_field(map, &["datePublished"]) {
+                            fields.push("datePublished");
+                        }
+                        if !has_any_field(map, &["author"]) {
+                            fields.push("author");
+                        }
+                        fields
+                    }
+                    "Organization" | "Person" | "Service" | "Course" => {
+                        if has_any_field(map, &["name"]) {
+                            Vec::new()
+                        } else {
+                            vec!["name"]
+                        }
+                    }
+                    "LocalBusiness" => {
+                        let mut fields = Vec::new();
+                        if !has_any_field(map, &["name"]) {
+                            fields.push("name");
+                        }
+                        if !has_any_field(map, &["address"]) {
+                            fields.push("address");
+                        }
+                        fields
+                    }
+                    "BreadcrumbList" | "ItemList" => {
+                        if has_any_field(map, &["itemListElement"]) {
+                            Vec::new()
+                        } else {
+                            vec!["itemListElement"]
+                        }
+                    }
+                    "FAQPage" => {
+                        if has_any_field(map, &["mainEntity"]) {
+                            Vec::new()
+                        } else {
+                            vec!["mainEntity"]
+                        }
+                    }
+                    "Event" => {
+                        let mut fields = Vec::new();
+                        if !has_any_field(map, &["name"]) {
+                            fields.push("name");
+                        }
+                        if !has_any_field(map, &["startDate"]) {
+                            fields.push("startDate");
+                        }
+                        if !has_any_field(map, &["location"]) {
+                            fields.push("location");
+                        }
+                        fields
+                    }
+                    "Recipe" => {
+                        let mut fields = Vec::new();
+                        for (label, names) in [
+                            ("name", &["name"][..]),
+                            ("image", &["image"][..]),
+                            ("recipeIngredient", &["recipeIngredient"][..]),
+                            ("recipeInstructions", &["recipeInstructions"][..]),
+                        ] {
+                            if !has_any_field(map, names) {
+                                fields.push(label);
+                            }
+                        }
+                        fields
+                    }
+                    "WebSite" => {
+                        let mut fields = Vec::new();
+                        if !has_any_field(map, &["name"]) {
+                            fields.push("name");
+                        }
+                        if !has_any_field(map, &["url"]) {
+                            fields.push("url");
+                        }
+                        fields
+                    }
+                    "VideoObject" => {
+                        let mut fields = Vec::new();
+                        for (label, names) in [
+                            ("name", &["name"][..]),
+                            ("description", &["description"][..]),
+                            ("thumbnailUrl", &["thumbnailUrl"][..]),
+                            ("uploadDate", &["uploadDate"][..]),
+                        ] {
+                            if !has_any_field(map, names) {
+                                fields.push(label);
+                            }
+                        }
+                        fields
+                    }
+                    "Review" => {
+                        let mut fields = Vec::new();
+                        if !has_any_field(map, &["itemReviewed"]) {
+                            fields.push("itemReviewed");
+                        }
+                        if !has_any_field(map, &["reviewRating", "author"]) {
+                            fields.push("reviewRating/author");
+                        }
+                        fields
+                    }
+                    "HowTo" => {
+                        let mut fields = Vec::new();
+                        if !has_any_field(map, &["name"]) {
+                            fields.push("name");
+                        }
+                        if !has_any_field(map, &["step"]) {
+                            fields.push("step");
+                        }
+                        fields
+                    }
+                    "JobPosting" => {
+                        let mut fields = Vec::new();
+                        for (label, names) in [
+                            ("title", &["title"][..]),
+                            ("description", &["description"][..]),
+                            ("datePosted", &["datePosted"][..]),
+                            ("hiringOrganization", &["hiringOrganization"][..]),
+                        ] {
+                            if !has_any_field(map, names) {
+                                fields.push(label);
+                            }
+                        }
+                        fields
+                    }
+                    _ => Vec::new(),
+                };
+                if !missing.is_empty() {
+                    let issue = format!("{}: нет полей {}", kind, missing.join(", "));
+                    if out.len() < 20 && !out.contains(&issue) {
+                        out.push(issue);
+                    }
+                }
+            }
+            if let Some(graph) = map.get("@graph") {
+                collect_jsonld_issues(graph, out);
+            }
+            for (key, nested) in map {
+                if key == "@graph" || key == "@context" {
+                    continue;
+                }
+                if nested.is_object() || nested.is_array() {
+                    collect_jsonld_issues(nested, out);
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+fn valid_hreflang_code(value: &str) -> bool {
+    let value = value.trim();
+    if value.eq_ignore_ascii_case("x-default") {
+        return true;
+    }
+    let mut parts = value.split('-');
+    let Some(language) = parts.next() else {
+        return false;
+    };
+    if !(2..=3).contains(&language.len()) || !language.chars().all(|ch| ch.is_ascii_alphabetic()) {
+        return false;
+    }
+    parts.all(|part| {
+        !part.is_empty() && part.len() <= 8 && part.chars().all(|ch| ch.is_ascii_alphanumeric())
+    })
+}
+
+fn looks_like_not_found_page(page: &PageFacts) -> bool {
+    if page.status != 200 || page.word_count >= 200 {
+        return false;
+    }
+    let title = page.title.as_deref().unwrap_or("").to_lowercase();
+    let h1 = page
+        .h1
+        .first()
+        .map(|v| v.to_lowercase())
+        .unwrap_or_default();
+    let head = format!("{title} {h1}");
+    head.contains("404")
+        || head.contains("страница не найдена")
+        || head.contains("страница не существует")
+        || head.contains("page not found")
+        || head.contains("not found")
 }
 
 fn collect_jsonld_types(value: &Value, out: &mut Vec<String>) {
@@ -334,10 +622,6 @@ pub struct RobotsReport {
 }
 
 pub fn parse_robots(base: &Url, status: u16, body: &str) -> RobotsReport {
-    let robots_url = base
-        .join("/robots.txt")
-        .map(|u| u.to_string())
-        .unwrap_or_default();
     let mut report = RobotsReport {
         base_url: base.to_string(),
         status,
@@ -422,7 +706,6 @@ pub fn parse_robots(base: &Url, status: u16, body: &str) -> RobotsReport {
         report.blocked_ai.sort();
         report.blocked_ai.dedup();
     }
-    let _ = robots_url;
     report
 }
 
@@ -620,6 +903,121 @@ fn finding(
     }
 }
 
+struct PageIssueItem {
+    label: String,
+    detail: String,
+    example: Option<String>,
+    count: usize,
+}
+
+struct PageIssueGroup {
+    category: &'static str,
+    title: &'static str,
+    lead: &'static str,
+    recommendation: &'static str,
+    priority: &'static str,
+    assignees: &'static [&'static str],
+    items: Vec<PageIssueItem>,
+    index: BTreeMap<String, usize>,
+}
+
+fn priority_value(priority: &str) -> u8 {
+    match priority {
+        "blocker" => 0,
+        "important" => 1,
+        _ => 2,
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn add_page_issue(
+    groups: &mut BTreeMap<&'static str, PageIssueGroup>,
+    check_id: &'static str,
+    category: &'static str,
+    title: &'static str,
+    lead: &'static str,
+    recommendation: &'static str,
+    priority: &'static str,
+    assignees: &'static [&'static str],
+    key: &str,
+    label: &str,
+    detail: String,
+    example: Option<&str>,
+) {
+    let group = groups.entry(check_id).or_insert_with(|| PageIssueGroup {
+        category,
+        title,
+        lead,
+        recommendation,
+        priority,
+        assignees,
+        items: Vec::new(),
+        index: BTreeMap::new(),
+    });
+    if priority_value(priority) < priority_value(group.priority) {
+        group.priority = priority;
+    }
+    if let Some(index) = group.index.get(key) {
+        group.items[*index].count += 1;
+    } else {
+        let index = group.items.len();
+        group.index.insert(key.to_string(), index);
+        group.items.push(PageIssueItem {
+            label: label.to_string(),
+            detail,
+            example: example.map(str::to_string),
+            count: 1,
+        });
+    }
+}
+
+fn flush_page_issues(
+    groups: BTreeMap<&'static str, PageIssueGroup>,
+    findings: &mut Vec<NewFinding>,
+) {
+    for (check_id, group) in groups {
+        let total: usize = group.items.iter().map(|item| item.count).sum();
+        let labels: BTreeSet<&str> = group.items.iter().map(|item| item.label.as_str()).collect();
+        let target = if labels.len() <= 6 {
+            labels.iter().copied().collect::<Vec<_>>().join(", ")
+        } else {
+            let first: Vec<&str> = labels.iter().copied().take(6).collect();
+            format!("{} и ещё {} шаблонов", first.join(", "), labels.len() - 6)
+        };
+        findings.push(NewFinding {
+            fingerprint: format!("{check_id}:site"),
+            check_id: check_id.to_string(),
+            category: group.category.to_string(),
+            title: group.title.to_string(),
+            description: format!(
+                "{} Затронуто шаблонов: {}, страниц: {}.",
+                group.lead,
+                labels.len(),
+                total
+            ),
+            target,
+            evidence: json!({
+                "affected_pages": total,
+                "templates": labels.iter().collect::<Vec<_>>(),
+                "examples": group.items.iter().map(|item| json!({
+                    "template": item.label,
+                    "detail": item.detail,
+                    "example": item.example,
+                    "count": item.count,
+                })).collect::<Vec<_>>(),
+            }),
+            recommendation: group.recommendation.to_string(),
+            priority: group.priority.to_string(),
+            assignees: group
+                .assignees
+                .iter()
+                .map(|role| (*role).to_string())
+                .collect(),
+            confidence: "confirmed".into(),
+        });
+    }
+}
+
 fn push_site_findings(
     base: &Url,
     robots: &RobotsReport,
@@ -642,20 +1040,19 @@ fn push_site_findings(
             &["programmer"],
         ));
     } else {
-        for (index, issue) in robots.issues.iter().enumerate() {
+        if !robots.issues.is_empty() {
             findings.push(finding(
-                format!("robots:issue:{}", hash_short(issue)),
+                "robots:issue:site".into(),
                 "robots_issue",
                 "robots",
-                "Проблема в robots.txt",
-                issue.clone(),
+                "Проблемы в robots.txt",
+                format!("В robots.txt найдены проблемы: {}.", robots.issues.join("; ")),
                 "/robots.txt",
-                json!({"issue": issue, "excerpt": robots.excerpt.chars().take(300).collect::<String>()}),
+                json!({"issues": robots.issues, "excerpt": robots.excerpt.chars().take(300).collect::<String>()}),
                 "Проверить директивы robots.txt: не закрывать важные разделы, добавить Sitemap, не ломать синтаксис.",
                 "important",
                 &["programmer"],
             ));
-            let _ = index;
         }
         if !robots.blocked_ai.is_empty() {
             findings.push(finding(
@@ -686,15 +1083,15 @@ fn push_site_findings(
             &["programmer"],
         ));
     } else {
-        for issue in &sitemap.issues {
+        if !sitemap.issues.is_empty() {
             findings.push(finding(
-                format!("sitemap:issue:{}", hash_short(issue)),
+                "sitemap:issue:site".into(),
                 "sitemap_issue",
                 "sitemap",
-                "Проблема в sitemap",
-                issue.clone(),
+                "Проблемы в sitemap",
+                format!("В sitemap найдены проблемы: {}.", sitemap.issues.join("; ")),
                 sitemap.url.clone(),
-                json!({"issue": issue, "checked": sitemap.sitemaps_checked}),
+                json!({"issues": sitemap.issues, "checked": sitemap.sitemaps_checked}),
                 "Исправить sitemap: валидный XML, только 200/индексируемые URL своего домена, актуальный lastmod, без дублей.",
                 "important",
                 &["programmer"],
@@ -716,186 +1113,377 @@ fn push_site_findings(
         }
     }
 
-    // Общие проверки по страницам и шаблонам.
+    // Общие проверки по страницам и шаблонам: одна находка на тип ошибки,
+    // описание — по шаблонам и страницам.
+    let mut groups: BTreeMap<&'static str, PageIssueGroup> = BTreeMap::new();
     let mut title_groups: BTreeMap<String, Vec<&PageFacts>> = BTreeMap::new();
     let mut desc_groups: BTreeMap<String, Vec<&PageFacts>> = BTreeMap::new();
     for page in pages {
         if page.status >= 400 {
-            findings.push(finding(
-                format!("status:{}:{}", page.status, page.template),
+            add_page_issue(
+                &mut groups,
                 "page_error_status",
                 "status",
-                format!("Страницы шаблона {} отвечают ошибкой {}", page.template, page.status),
-                format!("При обходе страница {} вернула HTTP {}. Это мешает индексации и пользователям.", page.url, page.status),
-                page.template.clone(),
-                json!({"url": page.url, "status": page.status, "template": page.template}),
+                "Страницы отвечают ошибкой HTTP",
+                "Часть страниц отдаёт ошибочный статус — это мешает индексации и пользователям.",
                 "Проверить маршрут/шаблон: страница должна отдавать 200 или 301 туда, где есть контент; 404/410 — только для реально удалённых.",
                 if page.status >= 500 { "blocker" } else { "important" },
                 &["programmer"],
-            ));
+                &page.template,
+                &page.template,
+                format!("HTTP {}", page.status),
+                Some(&page.url),
+            );
+        }
+        let meta_robots = format!(
+            "{} {}",
+            page.meta_robots.as_deref().unwrap_or(""),
+            page.x_robots_tag.as_deref().unwrap_or("")
+        )
+        .to_lowercase();
+        if meta_robots.contains("noindex") {
+            add_page_issue(
+                &mut groups,
+                "meta_noindex",
+                "indexing",
+                "Страницы закрыты от индексации (noindex)",
+                "В meta robots или X-Robots-Tag указан noindex — такие страницы выпадают из поиска.",
+                "Убрать noindex со страниц, которые должны попадать в поиск; оставить его только для служебных и дублирующих страниц осознанно.",
+                "blocker",
+                &["programmer"],
+                &page.template,
+                &page.template,
+                format!("noindex ({})", meta_robots.trim()),
+                Some(&page.url),
+            );
+        }
+        if let Some(description) = page.meta_description.as_deref() {
+            let len = description.trim().chars().count();
+            if len > 0 && page.status < 400 && !(70..=200).contains(&len) {
+                add_page_issue(
+                    &mut groups,
+                    "description_length",
+                    "meta",
+                    "Неудачная длина description",
+                    "Description короче 70 или длиннее 200 символов: сниппет может быть неинформативным или обрезаться (рекомендуется 120–160).",
+                    "Написать description на 120–160 символов: суть страницы, ключевой запрос и польза для пользователя.",
+                    "important",
+                    &["copywriter", "programmer"],
+                    &page.template,
+                    &page.template,
+                    format!("{} символов", len),
+                    Some(&page.url),
+                );
+            }
         }
         if page
             .meta_description
             .as_deref()
             .is_none_or(|v| v.trim().is_empty())
         {
-            findings.push(finding(
-                format!("meta:no_description:{}", page.template),
+            add_page_issue(
+                &mut groups,
                 "meta_missing_description",
                 "meta",
-                format!("Нет meta description в шаблоне {}", page.template),
-                format!("У страниц шаблона {} (пример: {}) не заполнен meta description. Поисковик формирует сниппет сам, кликабельность падает.", page.template, page.url),
-                page.template.clone(),
-                json!({"url": page.url, "count": pages.iter().filter(|p| p.template == page.template && p.meta_description.as_deref().unwrap_or("").trim().is_empty()).count()}),
+                "Не заполнен meta description",
+                "У части страниц нет meta description — поисковик формирует сниппет сам, кликабельность падает.",
                 "Заполнить уникальный description (примерно 120–160 символов) с сутью страницы и призывом к действию.",
                 "important",
                 &["copywriter", "programmer"],
-            ));
+                &page.template,
+                &page.template,
+                "description отсутствует".into(),
+                Some(&page.url),
+            );
         }
         if !page.viewport {
-            findings.push(finding(
-                format!("mobile:viewport:{}", page.template),
+            add_page_issue(
+                &mut groups,
                 "mobile_no_viewport",
                 "mobile",
-                format!("Нет viewport в шаблоне {}", page.template),
-                format!("Страница {} не содержит meta viewport — мобильная версия будет масштабироваться неправильно.", page.url),
-                page.template.clone(),
-                json!({"url": page.url}),
+                "Не указан viewport",
+                "Страницы без meta viewport неправильно масштабируются на мобильных устройствах.",
                 "Добавить <meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">.",
                 "important",
                 &["programmer"],
-            ));
+                &page.template,
+                &page.template,
+                "нет meta viewport".into(),
+                Some(&page.url),
+            );
         }
         if page.lang.as_deref().unwrap_or("").trim().is_empty() {
-            findings.push(finding(
-                format!("html:no_lang:{}", page.template),
+            add_page_issue(
+                &mut groups,
                 "html_no_lang",
                 "technical",
-                format!("Не указан lang в шаблоне {}", page.template),
-                format!("У <html> на странице {} нет атрибута lang.", page.url),
-                page.template.clone(),
-                json!({"url": page.url}),
+                "Не указан lang у <html>",
+                "Без атрибута lang поисковику сложнее определить язык страницы.",
                 "Указать корректный lang (например, ru) в шаблоне.",
                 "nice_to_have",
                 &["programmer"],
-            ));
+                &page.template,
+                &page.template,
+                "нет атрибута lang".into(),
+                Some(&page.url),
+            );
         }
         if page.canonical.as_deref().unwrap_or("").trim().is_empty() {
-            findings.push(finding(
-                format!("canonical:missing:{}", page.template),
+            add_page_issue(
+                &mut groups,
                 "canonical_missing",
                 "canonical",
-                format!("Нет canonical в шаблоне {}", page.template),
-                format!("Страница {} не содержит rel=canonical — при параметрах и дублях поисковик может выбрать не тот URL.", page.url),
-                page.template.clone(),
-                json!({"url": page.url}),
+                "Нет canonical",
+                "На части страниц нет rel=canonical — при параметрах и дублях поисковик может выбрать не тот URL.",
                 "Добавить абсолютный canonical на саму страницу (или на приоритетный URL для дублей).",
                 "important",
                 &["programmer"],
-            ));
+                &page.template,
+                &page.template,
+                "rel=canonical отсутствует".into(),
+                Some(&page.url),
+            );
+        } else if let Some(raw_canonical) = page.canonical.as_deref() {
+            let raw_canonical = raw_canonical.trim();
+            let parsed = Url::parse(raw_canonical)
+                .or_else(|_| Url::parse(&page.final_url).and_then(|base| base.join(raw_canonical)));
+            if parsed.is_err() {
+                add_page_issue(
+                    &mut groups,
+                    "canonical_invalid",
+                    "canonical",
+                    "Некорректный canonical",
+                    "Canonical не разбирается как URL — поисковик не сможет корректно склеить дубли.",
+                    "Указать абсолютный рабочий URL в rel=canonical.",
+                    "important",
+                    &["programmer"],
+                    &page.template,
+                    &page.template,
+                    format!("canonical «{}»", raw_canonical),
+                    Some(&page.url),
+                );
+            } else if let Ok(canonical_url) = parsed {
+                if !same_site(base, &canonical_url) {
+                    add_page_issue(
+                        &mut groups,
+                        "canonical_foreign",
+                        "canonical",
+                        "Canonical ведёт на другой сайт",
+                        "Canonical указывает на чужой домен: если это не осознанная склейка с другим сайтом, страница не будет индексироваться на своём домене.",
+                        "Проверить canonical: для обычных страниц он должен вести на URL этого же сайта.",
+                        "important",
+                        &["programmer"],
+                        &page.template,
+                        &page.template,
+                        format!("canonical «{}»", raw_canonical),
+                        Some(&page.url),
+                    );
+                } else if !raw_canonical.starts_with("http://")
+                    && !raw_canonical.starts_with("https://")
+                {
+                    add_page_issue(
+                        &mut groups,
+                        "canonical_relative",
+                        "canonical",
+                        "Относительный canonical",
+                        "Canonical указан относительно — абсолютный URL надёжнее для склейки дублей.",
+                        "Указать абсолютный canonical (с протоколом и доменом).",
+                        "nice_to_have",
+                        &["programmer"],
+                        &page.template,
+                        &page.template,
+                        format!("canonical «{}»", raw_canonical),
+                        Some(&page.url),
+                    );
+                }
+            }
         }
         if page.h1_count == 0 {
-            findings.push(finding(
-                format!("heading:no_h1:{}", page.template),
+            add_page_issue(
+                &mut groups,
                 "h1_missing",
                 "content",
-                format!("Нет H1 в шаблоне {}", page.template),
-                format!("На странице {} отсутствует заголовок H1.", page.url),
-                page.template.clone(),
-                json!({"url": page.url}),
+                "Нет H1",
+                "На части страниц отсутствует заголовок H1 — поисковику сложнее понять главную тему.",
                 "Добавить один осмысленный H1, отражающий тему страницы.",
                 "important",
                 &["copywriter", "programmer"],
-            ));
+                &page.template,
+                &page.template,
+                "H1 отсутствует".into(),
+                Some(&page.url),
+            );
         } else if page.h1_count > 1 {
-            findings.push(finding(
-                format!("heading:multiple_h1:{}", page.template),
+            add_page_issue(
+                &mut groups,
                 "h1_multiple",
                 "content",
-                format!("Несколько H1 в шаблоне {}", page.template),
-                format!(
-                    "На странице {} найдено H1: {}. Поисковику сложнее понять главную тему.",
-                    page.url, page.h1_count
-                ),
-                page.template.clone(),
-                json!({"url": page.url, "h1": page.h1}),
+                "Несколько H1",
+                "На части страниц больше одного H1 — поисковику сложнее понять главную тему.",
                 "Оставить один H1, остальные заголовки перевести в H2/H3.",
                 "nice_to_have",
                 &["copywriter", "programmer"],
-            ));
+                &page.template,
+                &page.template,
+                format!("H1: {}", page.h1_count),
+                Some(&page.url),
+            );
         }
         if page.word_count > 0 && page.word_count < 150 && page.status < 400 {
-            findings.push(finding(
-                format!("content:thin:{}", page.template),
+            add_page_issue(
+                &mut groups,
                 "thin_content",
                 "content",
-                format!("Тонкий контент в шаблоне {}", page.template),
-                format!("На странице {} всего ~{} слов. Поисковик может считать страницу малополезной.", page.url, page.word_count),
-                page.template.clone(),
-                json!({"url": page.url, "words": page.word_count}),
+                "Тонкий контент",
+                "На части страниц мало полезного текста — поисковик может считать их малополезными.",
                 "Дополнить страницу полезным текстом по интенту (или закрыть/объединить, если она не нужна).",
                 "important",
                 &["copywriter", "content_manager"],
-            ));
+                &page.template,
+                &page.template,
+                format!("~{} слов", page.word_count),
+                Some(&page.url),
+            );
         }
         if page.images_no_alt > 0 {
-            findings.push(finding(
-                format!("image:no_alt:{}", page.template),
+            add_page_issue(
+                &mut groups,
                 "image_no_alt",
                 "images",
-                format!("Картинки без alt в шаблоне {}", page.template),
-                format!(
-                    "На странице {} из {} изображений у {} пустой alt.",
-                    page.url, page.images_total, page.images_no_alt
-                ),
-                page.template.clone(),
-                json!({"url": page.url, "images": page.images_total, "no_alt": page.images_no_alt}),
-                "Заполнить alt по смыслу изображения; декоративным — alt=\"\".",
+                "Картинки без атрибута alt",
+                "У части изображений нет атрибута alt (декоративные с alt=\"\" ошибкой не считаются).",
+                "Заполнить alt по смыслу для контентных картинок; декоративным явно указать alt=\"\".",
                 "nice_to_have",
                 &["copywriter", "content_manager"],
-            ));
+                &page.template,
+                &page.template,
+                format!("{} из {} без alt", page.images_no_alt, page.images_total),
+                Some(&page.url),
+            );
         }
         if page.jsonld_invalid > 0 {
-            findings.push(finding(
-                format!("schema:invalid:{}", page.template),
+            add_page_issue(
+                &mut groups,
                 "schema_invalid",
                 "schema",
-                format!("Битая JSON-LD разметка в шаблоне {}", page.template),
-                format!("На странице {} найдено битых JSON-LD блоков: {}. Поисковик не сможет прочитать разметку.", page.url, page.jsonld_invalid),
-                page.template.clone(),
-                json!({"url": page.url, "invalid": page.jsonld_invalid}),
+                "Битая JSON-LD разметка",
+                "JSON-LD не парсится — поисковик не сможет прочитать разметку.",
                 "Проверить JSON-LD валидатором и исправить синтаксис.",
                 "important",
                 &["programmer"],
-            ));
+                &page.template,
+                &page.template,
+                format!("битых блоков: {}", page.jsonld_invalid),
+                Some(&page.url),
+            );
+        }
+        if !page.jsonld_issues.is_empty() {
+            add_page_issue(
+                &mut groups,
+                "schema_incomplete",
+                "schema",
+                "Неполная JSON-LD разметка",
+                "В JSON-LD не хватает обязательных или рекомендованных полей — разметка может не дать расширенный сниппет.",
+                "Дополнить JSON-LD обязательными и рекомендованными полями типа; проверять в Rich Results Test / валидаторе Яндекса.",
+                "important",
+                &["programmer"],
+                &page.template,
+                &page.template,
+                page.jsonld_issues.join("; "),
+                Some(&page.url),
+            );
+        }
+        if looks_like_not_found_page(page) {
+            add_page_issue(
+                &mut groups,
+                "soft_404",
+                "status",
+                "Страница-заглушка отдаёт 200",
+                "Страницы отвечают HTTP 200, но по заголовку и объёму текста похожи на «страница не найдена».",
+                "Отдавать 404/410 для несуществующих страниц, а не 200 с текстом «не найдена»; проверить шаблон и маршрутизацию.",
+                "important",
+                &["programmer"],
+                &page.template,
+                &page.template,
+                "200, похоже на «не найдена»".into(),
+                Some(&page.url),
+            );
+        }
+        if !page.hreflang.is_empty() {
+            let base_url = Url::parse(&page.final_url)
+                .or_else(|_| Url::parse(&page.url))
+                .unwrap_or_else(|_| base.clone());
+            let self_norm = normalize_url(&base_url, base_url.as_str()).map(|u| u.to_string());
+            let mut codes = BTreeSet::new();
+            let mut issues = Vec::new();
+            let mut has_self = false;
+            for (code, href) in &page.hreflang {
+                if !valid_hreflang_code(code) {
+                    issues.push(format!("некорректный код языка {code}"));
+                }
+                if !codes.insert(code.to_lowercase()) {
+                    issues.push(format!("дубль кода {code}"));
+                }
+                match normalize_url(&base_url, href) {
+                    Some(url) => {
+                        if self_norm.as_deref() == Some(url.as_str()) {
+                            has_self = true;
+                        }
+                    }
+                    None => issues.push(format!("некорректная ссылка {href}")),
+                }
+            }
+            if !has_self {
+                issues.push("нет ссылки на саму страницу".into());
+            }
+            if !issues.is_empty() {
+                add_page_issue(
+                    &mut groups,
+                    "hreflang_invalid",
+                    "hreflang",
+                    "Ошибки hreflang",
+                    "В hreflang есть некорректные коды языков, дубли, битые ссылки или нет ссылки на саму страницу.",
+                    "Проверить коды языков и абсолютные ссылки hreflang, добавить ссылку на саму страницу и взаимные ссылки на все версии.",
+                    "important",
+                    &["programmer"],
+                    &page.template,
+                    &page.template,
+                    issues.join("; "),
+                    Some(&page.url),
+                );
+            }
         }
         if page.elapsed_ms > 2000 {
-            findings.push(finding(
-                format!("speed:slow:{}", page.template),
+            add_page_issue(
+                &mut groups,
                 "speed_slow_response",
                 "speed",
-                format!("Медленный ответ в шаблоне {}", page.template),
-                format!("Страница {} отвечала {} мс — это больше 2 секунд, страдает TTFB и Core Web Vitals.", page.url, page.elapsed_ms),
-                page.template.clone(),
-                json!({"url": page.url, "elapsed_ms": page.elapsed_ms}),
+                "Медленный ответ сервера",
+                "Часть страниц отвечает дольше 2 секунд — страдает TTFB и Core Web Vitals.",
                 "Ускорить ответ сервера: кеширование, CDN, оптимизация запросов и TTFB.",
                 "important",
                 &["programmer"],
-            ));
+                &page.template,
+                &page.template,
+                format!("{} мс", page.elapsed_ms),
+                Some(&page.url),
+            );
         }
         if page.js_heavy && !page.rendered {
-            findings.push(finding(
-                format!("render:js_only:{}", page.template),
+            add_page_issue(
+                &mut groups,
                 "js_content_not_rendered",
                 "technical",
-                format!("Страница шаблона {} почти пустая без JS", page.template),
-                format!("Страница {} отдаёт мало текста в HTML и много скриптов — контент может быть не виден поисковику без рендера.", page.url),
-                page.template.clone(),
-                json!({"url": page.url, "words": page.word_count}),
+                "Страницы почти пустые без JS",
+                "В HTML мало текста и много скриптов — контент может быть не виден поисковику без рендера.",
                 "Сделать контент доступным в серверном HTML (SSR/предрендер) или проверить рендер в Google/Яндекс Вебмастере.",
                 "blocker",
                 &["programmer"],
-            ));
+                &page.template,
+                &page.template,
+                format!("~{} слов в HTML", page.word_count),
+                Some(&page.url),
+            );
         }
         if let Some(title) = page.title.as_deref() {
             let norm = collapse_ws(title).to_lowercase();
@@ -912,32 +1500,36 @@ fn push_site_findings(
         if page.status < 400 {
             let title_len = page.title.as_deref().unwrap_or("").chars().count();
             if title_len > 0 && !(15..=70).contains(&title_len) {
-                findings.push(finding(
-                    format!("meta:title_len:{}", page.template),
+                add_page_issue(
+                    &mut groups,
                     "title_length",
                     "meta",
-                    format!("Неудачная длина title в шаблоне {}", page.template),
-                    format!("Title страницы {} — {} символов (рекомендуется 30–60). В выдаче он может обрезаться или быть слишком коротким.", page.url, title_len),
-                    page.template.clone(),
-                    json!({"url": page.url, "title": page.title, "length": title_len}),
+                    "Неудачная длина title",
+                    "Title короче 15 или длиннее 70 символов (рекомендуется 30–60): в выдаче он может обрезаться или быть слишком коротким.",
                     "Сделать title информативным и в пределах ~30–60 символов.",
                     "important",
                     &["copywriter", "programmer"],
-                ));
+                    &page.template,
+                    &page.template,
+                    format!("{} символов", title_len),
+                    Some(&page.url),
+                );
             }
             if title_len == 0 {
-                findings.push(finding(
-                    format!("meta:no_title:{}", page.template),
+                add_page_issue(
+                    &mut groups,
                     "title_missing",
                     "meta",
-                    format!("Нет title в шаблоне {}", page.template),
-                    format!("Страница {} не содержит <title>.", page.url),
-                    page.template.clone(),
-                    json!({"url": page.url}),
+                    "Нет title",
+                    "Страницы не содержат <title> — поисковик не получает главный заголовок сниппета.",
                     "Добавить уникальный title в шаблон.",
                     "blocker",
                     &["copywriter", "programmer"],
-                ));
+                    &page.template,
+                    &page.template,
+                    "title отсутствует".into(),
+                    Some(&page.url),
+                );
             }
         }
     }
@@ -945,38 +1537,61 @@ fn push_site_findings(
         if group.len() > 1 {
             let templates: BTreeSet<String> = group.iter().map(|p| p.template.clone()).collect();
             let examples: Vec<String> = group.iter().take(5).map(|p| p.url.clone()).collect();
-            findings.push(finding(
-                format!("meta:dup_title:{}", hash_short(&title)),
+            let label = templates.iter().cloned().collect::<Vec<_>>().join(", ");
+            add_page_issue(
+                &mut groups,
                 "meta_duplicate_title",
                 "meta",
                 "Дублирующиеся title",
-                format!("Найдено {} страниц с одинаковым title «{}». Поисковик не различает их и выбирает одну.", group.len(), group[0].title.clone().unwrap_or_default()),
-                templates.iter().cloned().collect::<Vec<_>>().join(", "),
-                json!({"title": group[0].title, "count": group.len(), "examples": examples}),
+                "На нескольких страницах одинаковый title — поисковик не различает их и выбирает одну.",
                 "Сделать title уникальным для каждой страницы по шаблону с подстановкой названия/категории.",
                 "important",
                 &["copywriter", "programmer"],
-            ));
+                &format!("dup-title:{}", hash_short(&title)),
+                &label,
+                format!(
+                    "title «{}» — {} страниц (примеры: {})",
+                    group[0].title.clone().unwrap_or_default(),
+                    group.len(),
+                    examples.join(", ")
+                ),
+                None,
+            );
         }
     }
     for (desc, group) in desc_groups {
         if group.len() > 1 {
             let templates: BTreeSet<String> = group.iter().map(|p| p.template.clone()).collect();
             let examples: Vec<String> = group.iter().take(5).map(|p| p.url.clone()).collect();
-            findings.push(finding(
-                format!("meta:dup_description:{}", hash_short(&desc)),
+            let label = templates.iter().cloned().collect::<Vec<_>>().join(", ");
+            add_page_issue(
+                &mut groups,
                 "meta_duplicate_description",
                 "meta",
                 "Дублирующиеся description",
-                format!("Найдено {} страниц с одинаковым description «{}». Сниппеты будут одинаковыми, поисковик может заменить их сам.", group.len(), group[0].meta_description.clone().unwrap_or_default().chars().take(120).collect::<String>()),
-                templates.iter().cloned().collect::<Vec<_>>().join(", "),
-                json!({"description": group[0].meta_description, "count": group.len(), "examples": examples}),
+                "На нескольких страницах одинаковый description — сниппеты будут одинаковыми, поисковик может заменить их сам.",
                 "Сделать description уникальным для каждой страницы.",
                 "important",
                 &["copywriter", "programmer"],
-            ));
+                &format!("dup-desc:{}", hash_short(&desc)),
+                &label,
+                format!(
+                    "description «{}» — {} страниц (примеры: {})",
+                    group[0]
+                        .meta_description
+                        .clone()
+                        .unwrap_or_default()
+                        .chars()
+                        .take(120)
+                        .collect::<String>(),
+                    group.len(),
+                    examples.join(", ")
+                ),
+                None,
+            );
         }
     }
+    flush_page_issues(groups, findings);
     if base.scheme() == "http" {
         findings.push(finding(
             "https:site".into(),
@@ -991,7 +1606,6 @@ fn push_site_findings(
             &["programmer"],
         ));
     }
-    let _ = Duration::from_secs(1);
 }
 
 const DETERMINISTIC_CHECKS: &[&str] = &[
@@ -1004,14 +1618,22 @@ const DETERMINISTIC_CHECKS: &[&str] = &[
     "page_error_status",
     "page_fetch_error",
     "meta_missing_description",
+    "description_length",
+    "meta_noindex",
     "mobile_no_viewport",
     "html_no_lang",
     "canonical_missing",
+    "canonical_invalid",
+    "canonical_foreign",
+    "canonical_relative",
     "h1_missing",
     "h1_multiple",
     "thin_content",
     "image_no_alt",
     "schema_invalid",
+    "schema_incomplete",
+    "soft_404",
+    "hreflang_invalid",
     "speed_slow_response",
     "js_content_not_rendered",
     "title_length",
@@ -1019,6 +1641,13 @@ const DETERMINISTIC_CHECKS: &[&str] = &[
     "meta_duplicate_title",
     "meta_duplicate_description",
     "no_https",
+    "broken_internal_links",
+    "internal_links_server_error",
+    "soft_404_response",
+    "hreflang_no_return",
+    "hreflang_broken",
+    "lighthouse_performance",
+    "lighthouse_seo",
 ];
 
 pub fn is_deterministic_check(check_id: &str) -> bool {
@@ -1047,6 +1676,70 @@ mod tests {
 
     fn base() -> Url {
         Url::parse("https://example.com/").unwrap()
+    }
+
+    #[test]
+    fn visible_text_skips_scripts_and_decorative_alt() {
+        let html = r#"<html lang="ru"><head><title>Тест</title></head><body>
+            <script>const many = "слова слова слова слова слова слова слова слова слова слова";</script>
+            <style>.a { color: red; }</style>
+            <p>Полезный текст страницы.</p>
+            <img src="decor.svg" alt="">
+            <img src="photo.jpg">
+        </body></html>"#;
+        let facts = analyze_html(
+            &base(),
+            "https://example.com/",
+            "https://example.com/",
+            200,
+            html,
+            100,
+            false,
+        );
+        assert_eq!(facts.word_count, 3);
+        assert!(!facts.text_sample.contains("const many"));
+        assert_eq!(facts.images_total, 2);
+        assert_eq!(facts.images_no_alt, 1);
+    }
+
+    #[test]
+    fn findings_catch_noindex_bad_description_and_foreign_canonical() {
+        let html = r#"<html lang="ru"><head>
+            <title>Нормальный заголовок страницы для теста</title>
+            <meta name="description" content="Слишком коротко">
+            <meta name="robots" content="noindex, follow">
+            <meta name="viewport" content="width=device-width">
+            <link rel="canonical" href="https://other.example/page">
+        </head><body>
+            <h1>Заголовок</h1>
+            <p>Полезный текст страницы с несколькими словами для проверки объёма и длины.</p>
+        </body></html>"#;
+        let facts = analyze_html(
+            &base(),
+            "https://example.com/page",
+            "https://example.com/page",
+            200,
+            html,
+            120,
+            false,
+        );
+        let findings = build_findings(
+            &base(),
+            &RobotsReport {
+                exists: true,
+                ..Default::default()
+            },
+            &SitemapReport {
+                urls: vec!["https://example.com/".into()],
+                lastmod_count: 1,
+                ..Default::default()
+            },
+            &[facts],
+        );
+        let ids: BTreeSet<&str> = findings.iter().map(|item| item.check_id.as_str()).collect();
+        assert!(ids.contains("meta_noindex"));
+        assert!(ids.contains("description_length"));
+        assert!(ids.contains("canonical_foreign"));
     }
 
     #[test]
@@ -1099,6 +1792,71 @@ mod tests {
         assert_eq!(report.sitemaps, vec!["https://example.com/sitemap.xml"]);
         assert!(report.blocked_ai.contains(&"GPTBot".to_string()));
         assert!(report.groups.contains(&"Disallow: /admin/".to_string()));
+    }
+
+    #[test]
+    fn groups_same_issue_across_templates_into_one_finding() {
+        let html = r#"<html lang="ru"><head>
+            <title>Нормальный заголовок страницы для теста</title>
+            <meta name="description" content="Достаточно длинное описание страницы для проверки длины сниппета и отсутствия ложных срабатываний в тесте.">
+            <meta name="viewport" content="width=device-width">
+        </head><body>
+            <h1>Заголовок</h1>
+            <p>Полезный текст страницы с несколькими словами для проверки объёма и длины.</p>
+        </body></html>"#;
+        let p1 = analyze_html(
+            &base(),
+            "https://example.com/catalog/1",
+            "https://example.com/catalog/1",
+            200,
+            html,
+            100,
+            false,
+        );
+        let p2 = analyze_html(
+            &base(),
+            "https://example.com/blog/post",
+            "https://example.com/blog/post",
+            200,
+            html,
+            100,
+            false,
+        );
+        let findings = build_findings(
+            &base(),
+            &RobotsReport {
+                exists: true,
+                issues: vec!["нет Sitemap".into(), "пустой robots".into()],
+                ..Default::default()
+            },
+            &SitemapReport {
+                url: "https://example.com/sitemap.xml".into(),
+                urls: vec!["https://example.com/".into()],
+                lastmod_count: 1,
+                ..Default::default()
+            },
+            &[p1, p2],
+        );
+        let canonical: Vec<&NewFinding> = findings
+            .iter()
+            .filter(|item| item.check_id == "canonical_missing")
+            .collect();
+        assert_eq!(canonical.len(), 1);
+        assert_eq!(canonical[0].title, "Нет canonical");
+        assert!(canonical[0].fingerprint.ends_with(":site"));
+        assert!(canonical[0].description.contains("Затронуто шаблонов: 2"));
+        let examples = canonical[0].evidence["examples"].as_array().unwrap();
+        assert_eq!(examples.len(), 2);
+        assert_eq!(examples[0]["template"], "/catalog/:id");
+        assert_eq!(examples[1]["template"], "/blog/:id");
+        assert_eq!(examples[0]["example"], "https://example.com/catalog/1");
+        let robots: Vec<&NewFinding> = findings
+            .iter()
+            .filter(|item| item.check_id == "robots_issue")
+            .collect();
+        assert_eq!(robots.len(), 1);
+        assert!(robots[0].description.contains("нет Sitemap"));
+        assert!(robots[0].description.contains("пустой robots"));
     }
 
     #[test]

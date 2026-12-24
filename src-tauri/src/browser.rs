@@ -258,10 +258,54 @@ pub fn screenshot(
     })
 }
 
+const VITALS_SCRIPT: &str = r#"
+window.__seoSVitals = { lcp: 0, cls: 0, tbt: 0, longTasks: 0 };
+try {
+  new PerformanceObserver(function(list) {
+    list.getEntries().forEach(function(entry) {
+      if (entry.startTime && entry.startTime > window.__seoSVitals.lcp) window.__seoSVitals.lcp = entry.startTime;
+    });
+  }).observe({ type: 'largest-contentful-paint', buffered: true });
+} catch (e) {}
+try {
+  new PerformanceObserver(function(list) {
+    list.getEntries().forEach(function(entry) {
+      if (!entry.hadRecentInput && entry.value) window.__seoSVitals.cls += entry.value;
+    });
+  }).observe({ type: 'layout-shift', buffered: true });
+} catch (e) {}
+try {
+  new PerformanceObserver(function(list) {
+    list.getEntries().forEach(function(entry) {
+      var duration = entry.duration || 0;
+      if (duration > 50) {
+        window.__seoSVitals.tbt += duration - 50;
+        window.__seoSVitals.longTasks += 1;
+      }
+    });
+  }).observe({ type: 'longtask', buffered: true });
+} catch (e) {}
+"#;
+
 pub fn metrics(url: &str) -> Result<BrowserMetrics, AppError> {
     let browser = launch()?;
-    let tab = navigate(&browser, url)?;
-    let script = "(() => { const n = performance.getEntriesByType('navigation')[0] || {}; const res = performance.getEntriesByType('resource'); return JSON.stringify({ ttfb_ms: Math.round(n.responseStart || 0), dom_content_loaded_ms: Math.round(n.domContentLoadedEventEnd || 0), load_ms: Math.round(n.loadEventEnd || 0), resources: res.length, transfer_size: res.reduce((s, r) => s + (r.transferSize || 0), 0), dom_nodes: document.getElementsByTagName('*').length, images: document.images.length, scripts: document.scripts.length, title: document.title, lang: document.documentElement.lang, viewport: !!document.querySelector('meta[name=viewport]') }); })()";
+    let tab = browser
+        .new_tab()
+        .map_err(|e| AppError::Tool(format!("вкладка не создана: {e}")))?;
+    tab.call_method(Page::AddScriptToEvaluateOnNewDocument {
+        source: VITALS_SCRIPT.to_string(),
+        world_name: None,
+        include_command_line_api: Some(false),
+        run_immediately: Some(true),
+    })
+    .map_err(|e| AppError::Tool(format!("скрипт метрик не добавлен: {e}")))?;
+    let parsed = crate::net::validate_url(url)?;
+    tab.navigate_to(parsed.as_str())
+        .map_err(|e| AppError::Tool(format!("переход не удался: {e}")))?;
+    tab.wait_until_navigated()
+        .map_err(|e| AppError::Tool(format!("страница не загрузилась: {e}")))?;
+    std::thread::sleep(Duration::from_millis(700));
+    let script = "(() => { const n = performance.getEntriesByType('navigation')[0] || {}; const res = performance.getEntriesByType('resource'); const paints = performance.getEntriesByType('paint'); const v = window.__seoSVitals || {}; const paint = (name) => { const p = paints.find((item) => item.name === name); return p ? Math.round(p.startTime) : null; }; return JSON.stringify({ ttfb_ms: Math.round(n.responseStart || 0), first_paint_ms: paint('first-paint'), fcp_ms: paint('first-contentful-paint'), lcp_ms: Math.round(v.lcp || 0), cls: Math.round((v.cls || 0) * 10000) / 10000, tbt_ms: Math.round(v.tbt || 0), long_tasks: v.longTasks || 0, inp_ms: null, lab: true, dom_interactive_ms: Math.round(n.domInteractive || 0), dom_content_loaded_ms: Math.round(n.domContentLoadedEventEnd || 0), load_ms: Math.round(n.loadEventEnd || 0), resources: res.length, transfer_size: res.reduce((s, r) => s + (r.transferSize || 0), 0), dom_nodes: document.getElementsByTagName('*').length, images: document.images.length, scripts: document.scripts.length, title: document.title, lang: document.documentElement.lang, viewport: !!document.querySelector('meta[name=viewport]') }); })()";
     let result = tab
         .evaluate(script, true)
         .map_err(|e| AppError::Tool(format!("замер не выполнен: {e}")))?;
@@ -297,4 +341,18 @@ pub fn html_to_pdf(html: &str) -> Result<Vec<u8>, AppError> {
     };
     tab.print_to_pdf(Some(options))
         .map_err(|e| AppError::Tool(format!("PDF не создан: {e}")))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    #[ignore]
+    fn live_metrics_example_com() {
+        let metrics = metrics("https://example.com").expect("метрики Chromium");
+        println!("METRICS {}", metrics.data);
+        assert_eq!(metrics.data["lab"], true);
+        assert!(metrics.data["fcp_ms"].is_number());
+    }
 }

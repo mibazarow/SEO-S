@@ -13,7 +13,7 @@ use crate::llm::{self, LlmProfile, ModelInfo};
 use crate::report;
 use crate::skills;
 use crate::store::{AuditRow, DocumentRow, Finding, MessageRecord, Session, SkillRow, Store};
-use crate::urls::normalize_site_input;
+use crate::urls::{normalize_sections, normalize_site_input};
 use crate::workspace::Secrets;
 use crate::AppState;
 
@@ -159,17 +159,31 @@ pub fn session_get(state: State<'_, AppState>, session_id: i64) -> Result<Sessio
 }
 
 #[tauri::command]
-pub fn session_create(state: State<'_, AppState>, url: String) -> Result<Session, AppError> {
+pub async fn site_structure_preview(url: String) -> Result<Value, AppError> {
+    let preview = audit::preview_structure(&url).await?;
+    serde_json::to_value(preview).map_err(Into::into)
+}
+
+#[tauri::command]
+pub fn session_create(
+    state: State<'_, AppState>,
+    url: String,
+    excluded_sections: Option<Vec<String>>,
+) -> Result<Session, AppError> {
     let (normalized, domain) = normalize_site_input(&url)?;
     let store = store(&state);
     let session = store.create_session(&domain, &domain, normalized.as_str())?;
+    let excluded = normalize_sections(&excluded_sections.unwrap_or_default());
+    if !excluded.is_empty() {
+        store.set_session_excluded_sections(session.id, &excluded)?;
+    }
     store.log_action(
         "user",
         "session_create",
         &format!("session:{}", session.id),
         &domain,
     )?;
-    Ok(session)
+    store.get_session(session.id)
 }
 
 #[tauri::command]
@@ -457,6 +471,8 @@ pub async fn components_check(state: State<'_, AppState>) -> Result<Value, AppEr
         "scrapling_path": scrapling_path.map(|p| p.to_string_lossy().to_string()),
         "scrapling_browsers_path": crate::mcp::scrapling_browsers_path().map(|p| p.to_string_lossy().to_string()),
         "scrapling_ok": scrapling_ok,
+        "lighthouse_available": crate::lighthouse::available(),
+        "lighthouse_path": crate::lighthouse::resolved_dir().map(|p| p.to_string_lossy().to_string()),
         "scrapling_error": scrapling_error,
         "skills_count": store.count_skills()?,
         "database": workarea.db_path().to_string_lossy(),

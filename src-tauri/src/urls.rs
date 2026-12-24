@@ -119,6 +119,68 @@ fn is_dynamic_segment(segment: &str) -> bool {
     false
 }
 
+/// Раздел сайта — первый сегмент пути; для главной `/`.
+pub fn section_of(url: &Url) -> String {
+    let first = url
+        .path_segments()
+        .and_then(|mut segments| segments.find(|segment| !segment.is_empty()));
+    match first {
+        Some(segment) => format!("/{}", segment.to_lowercase()),
+        None => "/".into(),
+    }
+}
+
+/// Приводит список исключённых разделов к виду `/catalog`; главную исключить нельзя.
+pub fn normalize_sections(sections: &[String]) -> Vec<String> {
+    let mut result = BTreeSet::new();
+    for raw in sections {
+        if let Some(first) = raw.trim().split('/').find(|part| !part.is_empty()) {
+            result.insert(format!("/{}", first.to_lowercase()));
+        }
+    }
+    result.into_iter().collect()
+}
+
+pub fn is_excluded_section(url: &Url, excluded: &[String]) -> bool {
+    let section = section_of(url);
+    section != "/" && excluded.iter().any(|item| item == &section)
+}
+
+/// Область полного обхода: URL или путь -> префикс пути; пусто или "/" -> весь сайт.
+pub fn normalize_scope(base: &Url, input: &str) -> String {
+    let raw = input.trim();
+    if raw.is_empty() || raw == "/" {
+        return String::new();
+    }
+    let parsed = if raw.starts_with("http://") || raw.starts_with("https://") {
+        Url::parse(raw).ok()
+    } else {
+        let with_slash = if raw.starts_with('/') {
+            raw.to_string()
+        } else {
+            format!("/{raw}")
+        };
+        base.join(&with_slash).ok()
+    };
+    let Some(parsed) = parsed else {
+        return String::new();
+    };
+    let path = parsed.path().trim_end_matches('/').to_lowercase();
+    if path.is_empty() {
+        String::new()
+    } else {
+        path
+    }
+}
+
+pub fn in_scope(url: &Url, scope: &str) -> bool {
+    if scope.is_empty() {
+        return true;
+    }
+    let path = url.path().trim_end_matches('/').to_lowercase();
+    path == scope || path.starts_with(&format!("{scope}/"))
+}
+
 /// Шаблон URL: `/product/123` -> `/product/:id`, `/blog/foo/bar` -> `/blog/*`.
 pub fn template_of(url: &Url) -> String {
     let segments: Vec<&str> = url
@@ -211,6 +273,33 @@ mod tests {
         assert_eq!(n.as_str(), "https://example.com/catalog/item?color=red");
         assert!(normalize_url(&base, "mailto:a@b.c").is_none());
         assert!(normalize_url(&base, "#anchor").is_none());
+    }
+
+    #[test]
+    fn section_exclusion_skips_only_named_sections() {
+        let excluded =
+            normalize_sections(&[" /Catalog/Apples ".into(), "/".into(), "blog/".into()]);
+        assert_eq!(excluded, vec!["/blog".to_string(), "/catalog".to_string()]);
+        let root = u("https://example.com/");
+        let catalog = u("https://example.com/catalog/item");
+        let article = u("https://example.com/blog/post");
+        assert!(!is_excluded_section(&root, &excluded));
+        assert!(is_excluded_section(&catalog, &excluded));
+        assert!(is_excluded_section(&article, &excluded));
+    }
+
+    #[test]
+    fn scope_prefix_matches_section_and_nested_paths() {
+        let base = u("https://example.com/");
+        let scope = normalize_scope(&base, "catalog/");
+        assert_eq!(scope, "/catalog");
+        assert!(in_scope(&u("https://example.com/catalog"), &scope));
+        assert!(in_scope(&u("https://example.com/catalog/item"), &scope));
+        assert!(!in_scope(&u("https://example.com/catalog-old"), &scope));
+        assert!(!in_scope(&u("https://example.com/blog"), &scope));
+        let whole = normalize_scope(&base, "/");
+        assert!(whole.is_empty());
+        assert!(in_scope(&u("https://example.com/blog"), &whole));
     }
 
     #[test]

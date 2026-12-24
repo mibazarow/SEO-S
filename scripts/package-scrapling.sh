@@ -7,7 +7,7 @@ set -euo pipefail
 root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 target="$root/src-tauri/resources/scrapling"
 browsers="$target/browsers"
-venv="${SCRAPLING_PYTHON:-/Users/mb/Documents/MCP_SERVERS_LOCAL/scrapper.mcp/.venv/bin/python}"
+venv="${SCRAPLING_PYTHON:-$(command -v python3 || true)}"
 playwright_cache="${PLAYWRIGHT_CACHE:-$HOME/Library/Caches/ms-playwright}"
 
 if [ ! -x "$venv" ]; then

@@ -51,6 +51,37 @@ type SkillItem = {
 
 type ModelInfo = { id: string; context_window?: number | null };
 
+type SelectOption = { value: string; label: string; context?: number | null };
+
+type ModelSelectControl = {
+  setOptions(models: ModelInfo[], preferred?: string): void;
+  setSingle(value: string): void;
+  getValue(): string;
+  getContext(): number | null;
+  setDisabled(disabled: boolean): void;
+  onChange(handler: (value: string) => void): void;
+};
+
+const SELECTS = new Map<string, ModelSelectControl>();
+const SELECT_CLOSERS: Array<{ root: HTMLElement; close: () => void }> = [];
+
+type SectionPreview = {
+  path: string;
+  count: number;
+  excludable: boolean;
+};
+
+type SiteStructure = {
+  url: string;
+  domain: string;
+  total_urls: number;
+  sitemap_found: boolean;
+  sections: SectionPreview[];
+  warnings: string[];
+};
+
+let pendingStructure: (SiteStructure & { inputUrl: string }) | null = null;
+
 type SettingsView = {
   endpoint: string;
   api_key: string;
@@ -98,7 +129,6 @@ const STATE = {
   chatBusy: false,
   uploading: false,
   streamText: "",
-  activeTab: "chat",
   pendingAttachments: [] as DocumentRow[],
 };
 
@@ -130,10 +160,6 @@ function el<T extends HTMLElement = HTMLElement>(id: string): T {
   return node as T;
 }
 
-function setHidden(node: HTMLElement, hidden: boolean): void {
-  node.hidden = hidden;
-}
-
 let toastTimer: number | undefined;
 function toast(text: string, kind: "info" | "error" = "info"): void {
   const node = el("toast");
@@ -144,6 +170,282 @@ function toast(text: string, kind: "info" | "error" = "info"): void {
   toastTimer = window.setTimeout(() => {
     node.hidden = true;
   }, 4200);
+}
+
+function createSelect(rootId: string): ModelSelectControl {
+  const root = el(rootId);
+  const labelledBy = root.getAttribute("aria-labelledby");
+  root.classList.add("select");
+  root.replaceChildren();
+
+  const trigger = document.createElement("button");
+  trigger.type = "button";
+  trigger.className = "select-trigger";
+  trigger.setAttribute("role", "combobox");
+  trigger.setAttribute("aria-haspopup", "listbox");
+  trigger.setAttribute("aria-expanded", "false");
+  const menuId = `${rootId}-listbox`;
+  trigger.setAttribute("aria-controls", menuId);
+  if (labelledBy) trigger.setAttribute("aria-labelledby", labelledBy);
+
+  const valueSpan = document.createElement("span");
+  valueSpan.className = "select-value";
+  const chevron = document.createElementNS("http://www.w3.org/2000/svg", "svg");
+  chevron.setAttribute("viewBox", "0 0 16 16");
+  chevron.setAttribute("aria-hidden", "true");
+  chevron.classList.add("select-chevron");
+  const chevronPath = document.createElementNS("http://www.w3.org/2000/svg", "path");
+  chevronPath.setAttribute("d", "m4 6 4 4 4-4");
+  chevron.append(chevronPath);
+  trigger.append(valueSpan, chevron);
+
+  const menu = document.createElement("ul");
+  menu.className = "select-menu";
+  menu.id = menuId;
+  menu.setAttribute("role", "listbox");
+  menu.hidden = true;
+  root.append(trigger, menu);
+
+  let options: SelectOption[] = [];
+  let value = "";
+  let activeIndex = -1;
+  let open = false;
+  let disabled = false;
+  let typeBuffer = "";
+  let typeTimer: number | undefined;
+  const handlers: Array<(value: string) => void> = [];
+
+  const selectedOption = () => options.find((option) => option.value === value);
+
+  const updateValueText = () => {
+    const option = selectedOption();
+    valueSpan.textContent = option ? option.label : "Модель не выбрана";
+    trigger.title = option ? option.label : "";
+  };
+
+  const renderMenu = () => {
+    menu.replaceChildren();
+    if (options.length === 0) {
+      const empty = document.createElement("li");
+      empty.className = "select-empty";
+      empty.textContent = "Нет вариантов";
+      menu.append(empty);
+      return;
+    }
+    options.forEach((option, index) => {
+      const item = document.createElement("li");
+      item.className = `select-option${index === activeIndex ? " is-active" : ""}`;
+      item.id = `${rootId}-option-${index}`;
+      item.setAttribute("role", "option");
+      item.setAttribute("aria-selected", option.value === value ? "true" : "false");
+      const label = document.createElement("span");
+      label.textContent = option.label;
+      item.append(label);
+      if (option.context) {
+        const meta = document.createElement("span");
+        meta.className = "select-option-meta";
+        meta.textContent = `${option.context} токенов`;
+        item.append(meta);
+      }
+      item.addEventListener("pointerdown", (event) => event.preventDefault());
+      item.addEventListener("click", () => selectOption(index, true));
+      menu.append(item);
+    });
+  };
+
+  const scrollActive = () => {
+    if (activeIndex < 0) return;
+    document.getElementById(`${rootId}-option-${activeIndex}`)?.scrollIntoView({ block: "nearest" });
+  };
+
+  const updateActive = () => {
+    trigger.setAttribute(
+      "aria-activedescendant",
+      open && activeIndex >= 0 ? `${rootId}-option-${activeIndex}` : "",
+    );
+    menu.querySelectorAll<HTMLElement>(".select-option").forEach((node, index) => {
+      node.classList.toggle("is-active", index === activeIndex);
+    });
+  };
+
+  const closeMenu = (focusTrigger = false) => {
+    if (!open) return;
+    open = false;
+    menu.hidden = true;
+    trigger.setAttribute("aria-expanded", "false");
+    trigger.removeAttribute("aria-activedescendant");
+    if (focusTrigger) trigger.focus();
+  };
+
+  const openMenu = () => {
+    if (disabled || open) return;
+    for (const entry of SELECT_CLOSERS) {
+      if (entry.root !== root) entry.close();
+    }
+    open = true;
+    activeIndex = Math.max(
+      0,
+      options.findIndex((option) => option.value === value),
+    );
+    renderMenu();
+    updateActive();
+    menu.hidden = false;
+    trigger.setAttribute("aria-expanded", "true");
+    scrollActive();
+  };
+
+  function selectOption(index: number, notify: boolean): void {
+    const option = options[index];
+    if (!option) return;
+    const changed = option.value !== value;
+    value = option.value;
+    activeIndex = index;
+    updateValueText();
+    closeMenu(true);
+    if (changed && notify) {
+      for (const handler of handlers) handler(value);
+    }
+  }
+
+  const move = (delta: number) => {
+    if (options.length === 0) return;
+    if (!open) {
+      openMenu();
+      return;
+    }
+    activeIndex = (activeIndex + delta + options.length) % options.length;
+    updateActive();
+    scrollActive();
+  };
+
+  trigger.addEventListener("click", () => {
+    if (open) closeMenu();
+    else openMenu();
+  });
+
+  trigger.addEventListener("keydown", (event) => {
+    switch (event.key) {
+      case "ArrowDown":
+        event.preventDefault();
+        move(1);
+        break;
+      case "ArrowUp":
+        event.preventDefault();
+        move(-1);
+        break;
+      case "Home":
+        if (open) {
+          event.preventDefault();
+          activeIndex = 0;
+          updateActive();
+          scrollActive();
+        }
+        break;
+      case "End":
+        if (open) {
+          event.preventDefault();
+          activeIndex = options.length - 1;
+          updateActive();
+          scrollActive();
+        }
+        break;
+      case "Enter":
+      case " ":
+        if (open) {
+          event.preventDefault();
+          selectOption(activeIndex, true);
+        } else if (event.key === " ") {
+          event.preventDefault();
+          openMenu();
+        }
+        break;
+      case "Escape":
+        if (open) {
+          event.preventDefault();
+          closeMenu(true);
+        }
+        break;
+      case "Tab":
+        closeMenu();
+        break;
+      default:
+        if (event.key.length === 1 && !event.metaKey && !event.ctrlKey && !event.altKey) {
+          typeBuffer += event.key.toLowerCase();
+          if (typeTimer) window.clearTimeout(typeTimer);
+          typeTimer = window.setTimeout(() => {
+            typeBuffer = "";
+          }, 500);
+          const index = options.findIndex((option) => option.label.toLowerCase().startsWith(typeBuffer));
+          if (index >= 0) {
+            if (!open) openMenu();
+            activeIndex = index;
+            updateActive();
+            scrollActive();
+          }
+        }
+    }
+  });
+
+  document.addEventListener("pointerdown", (event) => {
+    if (!root.contains(event.target as Node)) closeMenu();
+  });
+
+  const api: ModelSelectControl = {
+    setOptions(models, preferred) {
+      options = models.map((model) => ({
+        value: model.id,
+        label: model.id,
+        context: model.context_window ?? null,
+      }));
+      if (preferred && options.some((option) => option.value === preferred)) {
+        value = preferred;
+      } else if (!options.some((option) => option.value === value)) {
+        value = options[0]?.value ?? "";
+      }
+      updateValueText();
+      if (open) {
+        activeIndex = Math.max(
+          0,
+          options.findIndex((option) => option.value === value),
+        );
+        renderMenu();
+        updateActive();
+      }
+    },
+    setSingle(nextValue) {
+      options = [{ value: nextValue, label: nextValue || "Модель не выбрана", context: null }];
+      value = nextValue;
+      updateValueText();
+      if (open) {
+        activeIndex = 0;
+        renderMenu();
+        updateActive();
+      }
+    },
+    getValue: () => value,
+    getContext: () => selectedOption()?.context ?? null,
+    setDisabled(nextDisabled) {
+      disabled = nextDisabled;
+      trigger.disabled = nextDisabled;
+      if (nextDisabled) closeMenu();
+    },
+    onChange(handler) {
+      handlers.push(handler);
+    },
+  };
+
+  SELECTS.set(rootId, api);
+  SELECT_CLOSERS.push({ root, close: () => closeMenu() });
+  updateValueText();
+  return api;
+}
+
+function selectControl(id: string): ModelSelectControl {
+  const control = SELECTS.get(id);
+  if (!control) {
+    throw new Error(`список #${id} не инициализирован`);
+  }
+  return control;
 }
 
 function errorText(error: unknown): string {
@@ -164,7 +466,6 @@ function formatDate(value?: string | null): string {
 // --- вкладки ---
 
 function switchTab(tab: string): void {
-  STATE.activeTab = tab;
   document.querySelectorAll<HTMLButtonElement>(".tab").forEach((button) => {
     button.classList.toggle("active", button.dataset.tab === tab);
   });
@@ -198,8 +499,8 @@ async function listenEvents(): Promise<void> {
     const activity = el("activity");
     activity.hidden = false;
     const statusLabel = event.payload.status === "started" ? "выполняется" : event.payload.status === "error" ? "ошибка" : "готово";
-    const detail = event.payload.detail ? ` · ${event.payload.detail}` : "";
-    activity.textContent = `Инструмент: ${event.payload.name} — ${statusLabel}${detail}`;
+    const detail = event.payload.detail ? ` (${event.payload.detail})` : "";
+    activity.textContent = `Инструмент ${event.payload.name}: ${statusLabel}${detail}`;
   });
   await listen<DonePayload>("chat-done", (event) => {
     if (!STATE.session || event.payload.session_id !== STATE.session.id) return;
@@ -226,7 +527,7 @@ async function listenEvents(): Promise<void> {
       panel.hidden = false;
       el("audit-stage").textContent = STAGE_LABEL[payload.stage] || payload.stage;
       el("audit-message").textContent = payload.message;
-      el("audit-counters").textContent = `Найдено URL: ${payload.found} · проверено: ${payload.checked} · шаблонов: ${payload.templates}`;
+      el("audit-counters").textContent = `Найдено URL: ${payload.found}, проверено: ${payload.checked}, шаблонов: ${payload.templates}`;
       el("audit-current-url").textContent = payload.current_url || "";
       const percent = payload.found > 0 ? Math.min(100, Math.round((payload.checked / payload.found) * 100)) : 8;
       el("audit-progress-bar").style.width = `${Math.max(percent, 4)}%`;
@@ -312,6 +613,7 @@ function renderSessions(): void {
     const main = document.createElement("button");
     main.type = "button";
     main.className = "session-main";
+    main.setAttribute("aria-current", STATE.session?.id === session.id ? "true" : "false");
     main.innerHTML = `<strong>${escapeHtml(session.title || session.domain)}</strong>
       <span class="session-meta">${escapeHtml(formatDate(session.last_audit_at || session.updated_at))}</span>`;
     main.addEventListener("click", () => {
@@ -335,6 +637,7 @@ function renderSessions(): void {
     del.type = "button";
     del.className = "session-delete";
     del.title = "Удалить сессию";
+    del.setAttribute("aria-label", `Удалить сессию ${session.title || session.domain}`);
     del.textContent = "×";
     del.addEventListener("click", (event) => {
       event.stopPropagation();
@@ -397,7 +700,7 @@ function updateEmptyState(): void {
   el("messages").hidden = !hasSession;
   el("chat-form").hidden = !hasSession;
   el("stream-bubble").hidden = !hasSession || !STATE.streamText;
-  el("activity").hidden = !hasSession;
+  if (!hasSession) el("activity").hidden = true;
 }
 
 function openNewSessionForm(): void {
@@ -407,10 +710,92 @@ function openNewSessionForm(): void {
   form.classList.remove("attention");
   void form.offsetWidth;
   form.classList.add("attention");
+  el("new-session-status").hidden = true;
   const input = el<HTMLInputElement>("new-session-url");
   input.focus();
   input.select();
   window.setTimeout(() => form.classList.remove("attention"), 1800);
+}
+
+function updateStructureSummary(): void {
+  if (!pendingStructure) return;
+  const checks = Array.from(
+    el("structure-list").querySelectorAll<HTMLInputElement>('input[type="checkbox"]'),
+  );
+  const included = checks.filter((item) => item.checked);
+  const urls = included.reduce((sum, item) => sum + Number(item.dataset.count || 0), 0);
+  const excluded = checks.length - included.length;
+  let text = `К обходу: разделов ${included.length} из ${checks.length}, URL ${urls}`;
+  if (excluded > 0) text += ` · исключено разделов: ${excluded}`;
+  el("structure-summary").textContent = text;
+}
+
+function openStructureModal(structure: SiteStructure & { inputUrl: string }): void {
+  pendingStructure = structure;
+  el("structure-url").textContent = structure.url;
+  const list = el("structure-list");
+  list.replaceChildren();
+  for (const section of structure.sections) {
+    const row = document.createElement("label");
+    row.className = "structure-row";
+    const check = document.createElement("input");
+    check.type = "checkbox";
+    check.checked = true;
+    check.dataset.path = section.path;
+    check.dataset.count = String(section.count);
+    if (!section.excludable) {
+      check.disabled = true;
+      row.classList.add("structure-row-root");
+    }
+    check.addEventListener("change", updateStructureSummary);
+    const name = document.createElement("span");
+    name.className = "structure-name";
+    const path = document.createElement("span");
+    path.className = "structure-path";
+    path.textContent = section.path;
+    name.append(path);
+    if (!section.excludable) {
+      const note = document.createElement("span");
+      note.className = "structure-root-note";
+      note.textContent = "главная, всегда включается";
+      name.append(note);
+    }
+    const meta = document.createElement("span");
+    meta.className = "structure-meta";
+    meta.textContent = `${section.count} URL`;
+    row.append(check, name, meta);
+    list.append(row);
+  }
+  updateStructureSummary();
+  const note = el("structure-note");
+  if (!structure.sitemap_found) {
+    note.textContent =
+      "Sitemap не найден или пуст. Структура собрана по меню главной. Аудит может идти долго: не закрывайте окно до завершения.";
+  } else {
+    note.textContent = "Аудит может идти долго. Не закрывайте окно до завершения.";
+  }
+  el("main").inert = true;
+  el("structure-modal").hidden = false;
+  el("structure-start").focus();
+}
+
+function closeStructureModal(keepInput = true): void {
+  el("structure-modal").hidden = true;
+  el("main").inert = false;
+  pendingStructure = null;
+  if (keepInput) {
+    const input = el<HTMLInputElement>("new-session-url");
+    if (!input.value.trim()) input.focus();
+  }
+}
+
+function selectedExcludedSections(): string[] {
+  return Array.from(
+    el("structure-list").querySelectorAll<HTMLInputElement>('input[type="checkbox"]'),
+  )
+    .filter((item) => !item.checked && !item.disabled)
+    .map((item) => item.dataset.path || "")
+    .filter(Boolean);
 }
 
 function updateChatControls(): void {
@@ -644,20 +1029,8 @@ async function sendMessage(text: string, attachments: DocumentRow[] = []): Promi
 
 // --- настройки ---
 
-function fillModelSelect(select: HTMLSelectElement, models: ModelInfo[], preferred?: string): void {
-  select.replaceChildren();
-  for (const model of models) {
-    const option = document.createElement("option");
-    option.value = model.id;
-    option.textContent = model.context_window ? `${model.id} (${model.context_window} токенов)` : model.id;
-    option.dataset.context = model.context_window ? String(model.context_window) : "";
-    select.append(option);
-  }
-  if (preferred && models.some((model) => model.id === preferred)) {
-    select.value = preferred;
-  } else if (models.length > 0) {
-    select.value = models[0].id;
-  }
+function fillModelSelect(selectId: string, models: ModelInfo[], preferred?: string): void {
+  selectControl(selectId).setOptions(models, preferred);
 }
 
 async function onboardingLoadModels(): Promise<void> {
@@ -672,14 +1045,14 @@ async function onboardingLoadModels(): Promise<void> {
   try {
     const models = await invoke<ModelInfo[]>("models_list", { endpoint, apiKey: key });
     if (models.length === 0) {
-      status.textContent = "Провайдер не вернул список — введите модель вручную.";
+      status.textContent = "Провайдер не вернул список. Введите модель вручную.";
       el("ob-model-row").hidden = true;
       el("ob-model-manual-row").hidden = false;
       return;
     }
     el("ob-model-row").hidden = false;
     el("ob-model-manual-row").hidden = true;
-    fillModelSelect(el<HTMLSelectElement>("ob-model"), models);
+    fillModelSelect("ob-model", models);
     status.textContent = `Найдено моделей: ${models.length}`;
     applyContextFromSelect("ob-model", "ob-context");
   } catch (error) {
@@ -690,11 +1063,8 @@ async function onboardingLoadModels(): Promise<void> {
 }
 
 function applyContextFromSelect(selectId: string, contextInputId: string): void {
-  const select = el<HTMLSelectElement>(selectId);
-  const option = select.selectedOptions[0];
-  if (!option) return;
-  const context = Number(option.dataset.context || "");
-  if (context > 0) {
+  const context = selectControl(selectId).getContext();
+  if (context && context > 0) {
     el<HTMLInputElement>(contextInputId).value = String(context);
   }
 }
@@ -706,7 +1076,7 @@ async function onboardingSubmit(event: Event): Promise<void> {
   const endpoint = el<HTMLInputElement>("ob-endpoint").value.trim();
   const apiKey = el<HTMLInputElement>("ob-key").value;
   const manualModel = el<HTMLInputElement>("ob-model-manual").value.trim();
-  const model = el("ob-model-row").hidden ? manualModel : el<HTMLSelectElement>("ob-model").value || manualModel;
+  const model = el("ob-model-row").hidden ? manualModel : selectControl("ob-model").getValue() || manualModel;
   const contextWindow = Number(el<HTMLInputElement>("ob-context").value) || 240000;
   if (!endpoint || !model) {
     errorBox.textContent = "Укажите API endpoint и модель.";
@@ -745,12 +1115,7 @@ async function loadSettingsTab(): Promise<void> {
   el<HTMLInputElement>("set-scrapling").value = s.scrapling_path || "";
   el<HTMLInputElement>("set-pdf-dir").value = s.default_pdf_dir || "";
   el<HTMLInputElement>("set-model-manual").value = s.model || "";
-  const select = el<HTMLSelectElement>("set-model");
-  select.replaceChildren();
-  const option = document.createElement("option");
-  option.value = s.model;
-  option.textContent = s.model || "—";
-  select.append(option);
+  selectControl("set-model").setSingle(s.model);
   el("skills-count").textContent = `${s.skills_count}`;
   await loadSkillsList();
   await loadWorkspaceFacts();
@@ -761,18 +1126,22 @@ async function settingsLoadModels(): Promise<void> {
   const key = el<HTMLInputElement>("set-key").value;
   const status = el("set-models-status");
   if (!endpoint) {
-    status.textContent = "Укажите endpoint";
+    status.textContent = "Укажите endpoint.";
     return;
   }
   status.textContent = "Загружаем…";
   try {
     const models = await invoke<ModelInfo[]>("models_list", { endpoint, apiKey: key });
     if (models.length === 0) {
-      status.textContent = "Список пуст — введите модель вручную";
+      status.textContent = "Список пуст. Введите модель вручную.";
       return;
     }
-    fillModelSelect(el<HTMLSelectElement>("set-model"), models, el<HTMLInputElement>("set-model-manual").value || STATE.settings?.model);
-    el<HTMLInputElement>("set-model-manual").value = el<HTMLSelectElement>("set-model").value;
+    fillModelSelect(
+      "set-model",
+      models,
+      el<HTMLInputElement>("set-model-manual").value || STATE.settings?.model,
+    );
+    el<HTMLInputElement>("set-model-manual").value = selectControl("set-model").getValue();
     status.textContent = `Найдено: ${models.length}`;
     applyContextFromSelect("set-model", "set-context");
   } catch (error) {
@@ -786,7 +1155,7 @@ async function settingsSubmit(event: Event): Promise<void> {
   errorBox.hidden = true;
   const endpoint = el<HTMLInputElement>("set-endpoint").value.trim();
   const apiKey = el<HTMLInputElement>("set-key").value;
-  const selectModel = el<HTMLSelectElement>("set-model").value;
+  const selectModel = selectControl("set-model").getValue();
   const manualModel = el<HTMLInputElement>("set-model-manual").value.trim();
   const model = manualModel || selectModel;
   const contextWindow = Number(el<HTMLInputElement>("set-context").value) || 240000;
@@ -822,7 +1191,7 @@ async function checkComponents(): Promise<void> {
     const report = await invoke<Record<string, unknown>>("components_check");
     box.textContent = JSON.stringify(report, null, 2);
     if (report.scrapling_ok) toast("Компоненты готовы");
-    else if (!report.scrapling_ok) toast("Scrapling MCP не отвечает — проверьте путь", "error");
+    else toast("Scrapling MCP не отвечает. Проверьте путь к серверу.", "error");
   } catch (error) {
     box.textContent = errorText(error);
   }
@@ -927,9 +1296,16 @@ function bindUi(): void {
     button.addEventListener("click", () => switchTab(button.dataset.tab || "chat"));
   });
 
+  const obModelSelect = createSelect("ob-model");
+  obModelSelect.onChange(() => applyContextFromSelect("ob-model", "ob-context"));
+  const setModelSelect = createSelect("set-model");
+  setModelSelect.onChange((value) => {
+    el<HTMLInputElement>("set-model-manual").value = value;
+    applyContextFromSelect("set-model", "set-context");
+  });
+
   el("ob-load-models").addEventListener("click", () => void onboardingLoadModels());
   el("onboarding-form").addEventListener("submit", (event) => void onboardingSubmit(event));
-  el<HTMLSelectElement>("ob-model").addEventListener("change", () => applyContextFromSelect("ob-model", "ob-context"));
 
   el("btn-new-session").addEventListener("click", () => openNewSessionForm());
   el("btn-create-first").addEventListener("click", () => openNewSessionForm());
@@ -937,25 +1313,76 @@ function bindUi(): void {
     const form = el("new-session-form");
     form.hidden = true;
     form.classList.remove("attention");
+    el("new-session-status").hidden = true;
   });
   el("new-session-form").addEventListener("submit", async (event) => {
     event.preventDefault();
     const url = el<HTMLInputElement>("new-session-url").value.trim();
     if (!url) return;
-    if (!window.confirm("Аудит большого сайта может идти долго. Не закрывайте окно и не усыпляйте компьютер до завершения. Начать?")) {
-      return;
-    }
+    const submit = el<HTMLButtonElement>("new-session-submit");
+    submit.disabled = true;
+    el("new-session-status").hidden = false;
     try {
-      const session = await invoke<Session>("session_create", { url });
+      const structure = await invoke<SiteStructure>("site_structure_preview", { url });
+      openStructureModal({ ...structure, inputUrl: url });
+    } catch (error) {
+      toast(errorText(error), "error");
+    } finally {
+      submit.disabled = false;
+      el("new-session-status").hidden = true;
+    }
+  });
+  el("structure-cancel").addEventListener("click", () => closeStructureModal());
+  el("structure-start").addEventListener("click", async () => {
+    if (!pendingStructure) return;
+    const url = pendingStructure.inputUrl;
+    const excluded = selectedExcludedSections();
+    const start = el<HTMLButtonElement>("structure-start");
+    start.disabled = true;
+    try {
+      const session = await invoke<Session>("session_create", { url, excludedSections: excluded });
       el<HTMLInputElement>("new-session-url").value = "";
       const form = el("new-session-form");
       form.hidden = true;
       form.classList.remove("attention");
+      closeStructureModal(false);
       await loadSessions();
       await selectSession(session);
-      await sendMessage(`Сделай полный SEO-аудит сайта ${session.start_url}. Сначала вызови инструмент audit_start.`);
+      const exclusionNote =
+        excluded.length > 0
+          ? ` Исключённые пользователем разделы (не обходить): ${excluded.join(", ")}.`
+          : "";
+      await sendMessage(
+        `Сделай полный SEO-аудит сайта ${session.start_url}. Сначала вызови инструмент audit_start.${exclusionNote}`,
+      );
     } catch (error) {
       toast(errorText(error), "error");
+    } finally {
+      start.disabled = false;
+    }
+  });
+  document.addEventListener("keydown", (event) => {
+    const modal = el("structure-modal");
+    if (modal.hidden) return;
+    if (event.key === "Escape") {
+      closeStructureModal();
+      return;
+    }
+    if (event.key !== "Tab") return;
+    const focusable = Array.from(
+      modal.querySelectorAll<HTMLElement>(
+        'button:not([disabled]), input:not([disabled]), [href], [tabindex]:not([tabindex="-1"])',
+      ),
+    ).filter((node) => node.offsetParent !== null);
+    if (focusable.length === 0) return;
+    const first = focusable[0];
+    const last = focusable[focusable.length - 1];
+    if (event.shiftKey && document.activeElement === first) {
+      event.preventDefault();
+      last.focus();
+    } else if (!event.shiftKey && document.activeElement === last) {
+      event.preventDefault();
+      first.focus();
     }
   });
   el("session-search").addEventListener("input", () => renderSessions());
@@ -998,10 +1425,6 @@ function bindUi(): void {
 
   el("set-load-models").addEventListener("click", () => void settingsLoadModels());
   el("settings-form").addEventListener("submit", (event) => void settingsSubmit(event));
-  el<HTMLSelectElement>("set-model").addEventListener("change", () => {
-    el<HTMLInputElement>("set-model-manual").value = el<HTMLSelectElement>("set-model").value;
-    applyContextFromSelect("set-model", "set-context");
-  });
   el("set-check").addEventListener("click", () => void checkComponents());
   el("refresh-status").addEventListener("click", () => void loadWorkspaceFacts());
   el("skills-search").addEventListener("input", () => renderSkills());
@@ -1055,7 +1478,7 @@ async function boot(): Promise<void> {
   try {
     const status = await invoke<Record<string, unknown>>("workspace_status");
     const sidebar = el("sidebar-status");
-    sidebar.textContent = status.model_configured ? `База: v${status.schema_version} · скиллов: ${status.skills_count}` : "Модель не подключена";
+    sidebar.textContent = status.model_configured ? `База: v${status.schema_version}, скиллов: ${status.skills_count}` : "Модель не подключена";
     if (!status.model_configured) {
       await showOnboarding();
     } else {

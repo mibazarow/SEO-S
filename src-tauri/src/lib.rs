@@ -6,6 +6,7 @@ mod commands;
 mod context;
 mod documents;
 mod error;
+mod lighthouse;
 mod llm;
 mod mcp;
 mod net;
@@ -78,6 +79,15 @@ fn init_state(app: &tauri::App) -> Result<AppState, AppError> {
                 break;
             }
         }
+        for candidate in [root.join("resources/lighthouse"), root.join("lighthouse")] {
+            if candidate
+                .join("node_modules/lighthouse/cli/index.js")
+                .is_file()
+            {
+                lighthouse::set_lighthouse_dir(candidate);
+                break;
+            }
+        }
     }
     if let Ok(settings) = workarea.load_settings() {
         if let Some(path) = settings.browser_path {
@@ -125,6 +135,7 @@ pub fn run() {
             commands::models_list,
             commands::sessions_list,
             commands::session_get,
+            commands::site_structure_preview,
             commands::session_create,
             commands::session_rename,
             commands::session_delete,

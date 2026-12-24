@@ -1,5 +1,6 @@
 use std::fs;
 use std::path::PathBuf;
+use std::sync::OnceLock;
 
 use serde_json::Value;
 
@@ -15,6 +16,60 @@ pub fn escape_html(input: &str) -> String {
         .replace('>', "&gt;")
         .replace('"', "&quot;")
         .replace('\'', "&#39;")
+}
+
+fn linkify_text(text: &str) -> String {
+    static URL_RE: OnceLock<regex::Regex> = OnceLock::new();
+    let re = URL_RE.get_or_init(|| {
+        regex::Regex::new(r#"https?://[^\s<>"']+"#).expect("корректное регулярное выражение URL")
+    });
+    let mut out = String::new();
+    let mut last = 0;
+    for found in re.find_iter(text) {
+        out.push_str(&escape_html(&text[last..found.start()]));
+        let raw = found.as_str();
+        let trimmed = raw.trim_end_matches(['.', ',', ';', ':', ')', '»', '…']);
+        let suffix = &raw[trimmed.len()..];
+        out.push_str(&format!(
+            r#"<a href="{}">{}</a>"#,
+            escape_html(trimmed),
+            escape_html(trimmed)
+        ));
+        out.push_str(&escape_html(suffix));
+        last = found.end();
+    }
+    out.push_str(&escape_html(&text[last..]));
+    out
+}
+
+fn structured_examples(item: &Finding) -> Vec<(String, String, Option<String>, usize)> {
+    let Some(evidence) = item.evidence.as_object() else {
+        return Vec::new();
+    };
+    if !evidence.contains_key("templates") {
+        return Vec::new();
+    }
+    let Some(items) = evidence.get("examples").and_then(Value::as_array) else {
+        return Vec::new();
+    };
+    items
+        .iter()
+        .filter_map(|example| {
+            let object = example.as_object()?;
+            let template = object.get("template")?.as_str()?.to_string();
+            let detail = object
+                .get("detail")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_string();
+            let link = object
+                .get("example")
+                .and_then(Value::as_str)
+                .map(str::to_string);
+            let count = object.get("count").and_then(Value::as_u64).unwrap_or(1) as usize;
+            Some((template, detail, link, count))
+        })
+        .collect()
 }
 
 fn priority_label(priority: &str) -> &'static str {
@@ -52,16 +107,6 @@ fn status_label(status: &str) -> &'static str {
         "new" => "новое",
         "ignored" => "исключено",
         _ => "",
-    }
-}
-
-fn compact_json(value: &Value) -> String {
-    let text = serde_json::to_string_pretty(value).unwrap_or_default();
-    let limited: String = text.chars().take(3000).collect();
-    if text.chars().count() > 3000 {
-        format!("{limited}\n…")
-    } else {
-        limited
     }
 }
 
@@ -189,21 +234,55 @@ fn render_finding_card(html: &mut String, item: &Finding, badge_class: &str) {
         r#"<p class="finding-roles">Кому: {}</p>"#,
         escape_html(&roles_text)
     ));
-    html.push_str(&format!(
-        r#"<div class="finding-block"><div class="label">Цель</div><p><span class="target">{}</span></p></div>"#,
-        escape_html(&item.target)
-    ));
+    let structured = structured_examples(item);
+    if structured.is_empty() {
+        html.push_str(&format!(
+            r#"<div class="finding-block"><div class="label">Цель</div><p><span class="target">{}</span></p></div>"#,
+            escape_html(&item.target)
+        ));
+    }
     html.push_str(&format!(
         r#"<div class="finding-block"><div class="label">Что не так</div><p>{}</p></div>"#,
-        escape_html(&item.description)
+        linkify_text(&item.description)
     ));
-    html.push_str(&format!(
-        r#"<div class="finding-block"><div class="label">Доказательство</div><pre>{}</pre></div>"#,
-        escape_html(&compact_json(&item.evidence))
-    ));
+    if !structured.is_empty() {
+        let uniform_detail = structured.len() > 1
+            && structured
+                .iter()
+                .all(|(_, detail, _, _)| detail == &structured[0].1);
+        html.push_str(
+            r#"<div class="finding-block"><div class="label">Где смотреть</div><ul class="finding-pages">"#,
+        );
+        for (template, detail, link, count) in &structured {
+            let mut line = format!(
+                r#"<span class="page-template">{}</span>"#,
+                escape_html(template)
+            );
+            if !uniform_detail && !detail.is_empty() {
+                line.push_str(&format!(
+                    r#" — <span class="page-detail">{}</span>"#,
+                    linkify_text(detail)
+                ));
+            }
+            if *count > 1 {
+                line.push_str(&format!(
+                    r#" <span class="page-count">· страниц: {count}</span>"#
+                ));
+            }
+            if let Some(url) = link {
+                line.push_str(&format!(
+                    r#" · <a href="{}">{}</a>"#,
+                    escape_html(url),
+                    escape_html(url)
+                ));
+            }
+            html.push_str(&format!("<li>{line}</li>"));
+        }
+        html.push_str("</ul></div>");
+    }
     html.push_str(&format!(
         r#"<div class="finding-block recommendation"><div class="label">Рекомендация</div><p>{}</p></div>"#,
-        escape_html(&item.recommendation)
+        linkify_text(&item.recommendation)
     ));
     if item.confidence == "hypothesis" {
         html.push_str(r#"<p class="hypothesis">Гипотеза: требует подтверждения владельцем.</p>"#);
@@ -216,6 +295,7 @@ pub fn render_report_html(
     audit: &AuditRow,
     coverage: &Value,
     findings: &[Finding],
+    is_final: bool,
 ) -> String {
     let html_escape = escape_html;
     let blocker = findings
@@ -347,6 +427,8 @@ pub fn render_report_html(
       .doc-meta div { display: flex; gap: 1.5mm; }
       .doc-meta dt { color: #7a828c; }
       .doc-meta dd { margin: 0; color: #29303a; font-weight: 500; }
+      .report-note { max-width: 82ch; margin: 4mm 0 0; padding: 2.5mm 0; border-top: .5pt solid #d6d8dc; border-bottom: .5pt solid #d6d8dc; color: #4c5561; font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Arial, sans-serif; font-size: 8.8pt; line-height: 1.45; }
+      .report-note b { color: #22272e; font-weight: 600; }
       .block { margin-bottom: 6mm; }
       .block > h2 { margin: 0 0 2.5mm; color: #171b21; font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Arial, sans-serif; font-size: 11.5pt; font-weight: 650; letter-spacing: -.005em; }
       .summary { display: grid; grid-template-columns: 34mm 1fr; gap: 7mm; align-items: start; padding-bottom: 5mm; border-bottom: .5pt solid #d6d8dc; }
@@ -388,7 +470,12 @@ pub fn render_report_html(
       .finding-block .label { margin-bottom: .7mm; color: #68707b; font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Arial, sans-serif; font-size: 8pt; font-weight: 600; }
       .finding-block p { margin-bottom: 0; }
       .target { color: #2f3640; font-family: 'SF Mono', Menlo, Consolas, monospace; font-size: 8.4pt; overflow-wrap: anywhere; }
-      pre { margin: .8mm 0 0; padding: 2.2mm 2.8mm; border-radius: 1.5mm; background: #f5f5f3; color: #414852; font-family: 'SF Mono', Menlo, Consolas, monospace; font-size: 7.7pt; line-height: 1.4; white-space: pre-wrap; word-break: break-word; }
+      .finding-block a { color: #2f4f6f; text-decoration: underline; text-decoration-thickness: .4pt; text-underline-offset: 1pt; overflow-wrap: anywhere; }
+      .finding-pages { list-style: none; margin: 0; padding: 0; }
+      .finding-pages li { margin: 0 0 1.2mm; line-height: 1.4; overflow-wrap: anywhere; }
+      .finding-pages li:last-child { margin-bottom: 0; }
+      .page-template { color: #2f3640; font-family: 'SF Mono', Menlo, Consolas, monospace; font-size: 8.5pt; }
+      .page-count { color: #68707b; font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Arial, sans-serif; font-size: 8.2pt; white-space: nowrap; }
       .hypothesis { margin: 1.8mm 0 0; color: #7a4b12; font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Arial, sans-serif; font-size: 8.3pt; }
       .status-list { list-style: none; margin: 0; padding: 0; }
       .status-list li { display: flex; justify-content: space-between; gap: 5mm; padding: 1.8mm 0; border-bottom: .5pt solid #e2e4e8; font-size: 9.5pt; page-break-inside: avoid; break-inside: avoid; }
@@ -435,7 +522,21 @@ pub fn render_report_html(
         r#"<div><dt>Аудит</dt><dd>#{}</dd></div>"#,
         audit.id
     ));
-    html.push_str("</dl></header>");
+    html.push_str(&format!(
+        r#"<div><dt>Отчёт</dt><dd>{}</dd></div>"#,
+        if is_final {
+            "итоговый"
+        } else {
+            "промежуточный"
+        }
+    ));
+    html.push_str("</dl>");
+    if is_final {
+        html.push_str(r#"<p class="report-note"><b>Итоговый отчёт.</b> Учитывает все находки, включая добавленные после анализа ИИ.</p>"#);
+    } else {
+        html.push_str(r#"<p class="report-note"><b>Промежуточный отчёт.</b> Сформирован сразу после обхода, до анализа ИИ. Полный отчёт с выводами анализа появится отдельным документом.</p>"#);
+    }
+    html.push_str("</header>");
 
     html.push_str(r#"<section class="block"><h2>Краткая выжимка</h2><div class="summary">"#);
     html.push_str(&format!(
@@ -483,6 +584,84 @@ pub fn render_report_html(
         html.push_str(&format!(
             r#"<p class="templates"><b>Шаблоны:</b> {}</p>"#,
             parts.join(", ")
+        ));
+    }
+    let excluded: Vec<String> = coverage
+        .get("excluded_sections")
+        .and_then(|value| value.as_array())
+        .map(|items| {
+            items
+                .iter()
+                .filter_map(|item| item.as_str().map(html_escape))
+                .collect()
+        })
+        .unwrap_or_default();
+    if !excluded.is_empty() {
+        html.push_str(&format!(
+            r#"<p class="templates"><b>Исключённые разделы:</b> {}</p>"#,
+            excluded.join(", ")
+        ));
+    }
+    if let Some(lh) = coverage
+        .get("homepage_lighthouse")
+        .filter(|value| value.is_object())
+    {
+        let score = |key: &str| {
+            lh["scores"]
+                .get(key)
+                .and_then(Value::as_u64)
+                .map(|value| value.to_string())
+                .unwrap_or_else(|| "—".into())
+        };
+        let metric = |key: &str| {
+            lh["metrics"]
+                .get(key)
+                .and_then(Value::as_f64)
+                .map(|value| format!("{value:.0}"))
+                .unwrap_or_else(|| "—".into())
+        };
+        let cls = lh["metrics"]["cls"]
+            .as_f64()
+            .map(|value| format!("{value:.3}"))
+            .unwrap_or_else(|| "—".into());
+        html.push_str(&format!(
+            r#"<p class="templates"><b>Lighthouse (главная, mobile, локально):</b> Performance {}, Accessibility {}, Best Practices {}, SEO {}; LCP {} мс, CLS {}, TBT {} мс.</p>"#,
+            score("performance"),
+            score("accessibility"),
+            score("best_practices"),
+            score("seo"),
+            metric("lcp_ms"),
+            cls,
+            metric("tbt_ms")
+        ));
+    }
+    if coverage
+        .get("full_scan")
+        .and_then(Value::as_bool)
+        .unwrap_or(false)
+    {
+        let scope_text = coverage
+            .get("full_scan_scope")
+            .and_then(Value::as_str)
+            .unwrap_or("весь сайт");
+        let requested = coverage
+            .get("full_scan_requested")
+            .and_then(Value::as_u64)
+            .unwrap_or(0);
+        let truncated = coverage
+            .get("full_scan_truncated")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        let suffix = if truncated {
+            " (лимит достигнут, часть URL не проверена)"
+        } else {
+            ""
+        };
+        html.push_str(&format!(
+            r#"<p class="templates"><b>Режим:</b> полный обход {scope_text}, URL в области: {requested}{suffix}</p>"#,
+            scope_text = html_escape(scope_text),
+            requested = requested,
+            suffix = suffix
         ));
     }
     html.push_str("</section></section>");
@@ -595,20 +774,31 @@ pub fn generate_report(
     store: &Store,
     session_id: i64,
     audit_id: i64,
+    is_final: bool,
 ) -> Result<DocumentRow, AppError> {
     let session = store.get_session(session_id)?;
     let audit = store.get_audit(audit_id)?;
     let findings = store.list_findings(session_id, Some(audit_id), None)?;
     let coverage = audit.coverage.clone().unwrap_or(Value::Null);
-    let html = render_report_html(&session, &audit, &coverage, &findings);
+    let html = render_report_html(&session, &audit, &coverage, &findings, is_final);
     let reports_dir = workarea.audit_dir(session_id, audit_id).join("reports");
     fs::create_dir_all(&reports_dir)?;
     let stamp = timestamp("[year][month][day]-[hour][minute]", "report");
     let domain = sanitize_filename(&session.domain);
-    let pdf_path = reports_dir.join(format!("{domain}-seo-audit-{stamp}.pdf"));
+    let stage_slug = if is_final { "final" } else { "intermediate" };
+    let pdf_path = reports_dir.join(format!("{domain}-seo-audit-{stage_slug}-{stamp}.pdf"));
     let pdf = browser::html_to_pdf(&html)?;
     fs::write(&pdf_path, &pdf)?;
-    let title = format!("SEO-аудит {} от {}", session.domain, stamp);
+    let title = format!(
+        "SEO-аудит {} — {} отчёт от {}",
+        session.domain,
+        if is_final {
+            "итоговый"
+        } else {
+            "промежуточный"
+        },
+        stamp
+    );
     store.add_document(
         session_id,
         Some(audit_id),
@@ -700,6 +890,7 @@ mod tests {
             last_audit_status: Some("complete".into()),
             last_audit_at: None,
             open_findings: 1,
+            excluded_sections: vec![],
         };
         let audit = AuditRow {
             id: 1,
@@ -737,8 +928,11 @@ mod tests {
             &audit,
             &audit.coverage.clone().unwrap(),
             &[finding],
+            false,
         );
         assert!(html.contains("SEO-аудит: example.com"));
+        assert!(html.contains("Промежуточный отчёт"));
+        assert!(html.contains("<dd>промежуточный</dd>"));
         assert!(html.contains("&lt;script&gt;alert(1)&lt;/script&gt;"));
         assert!(!html.contains("<script>alert(1)</script>"));
         assert!(html.contains("Копирайтер, Программист"));
@@ -747,6 +941,8 @@ mod tests {
         assert!(html.contains(r#"class="summary""#));
         assert!(html.contains(r#"class="top-item""#));
         assert!(html.contains(r#"class="finding-block recommendation""#));
+        assert!(!html.contains("Доказательство"));
+        assert!(!html.contains("/product/1"));
     }
 
     #[test]
@@ -761,6 +957,7 @@ mod tests {
             last_audit_status: None,
             last_audit_at: None,
             open_findings: 4,
+            excluded_sections: vec![],
         };
         let audit = AuditRow {
             id: 1,
@@ -799,7 +996,9 @@ mod tests {
             make(3, "meta", "programmer", "Не хватает alt и title"),
             make(4, "technical", "programmer", "Ошибка 500 в sitemap"),
         ];
-        let html = render_report_html(&session, &audit, &json!({}), &findings);
+        let html = render_report_html(&session, &audit, &json!({}), &findings, true);
+        assert!(html.contains("Итоговый отчёт"));
+        assert!(html.contains("<dd>итоговый</dd>"));
         let tech = html.find("Техническая часть").unwrap();
         let seo = html
             .find("SEO-исправления на стороне программиста")
@@ -813,6 +1012,75 @@ mod tests {
         assert!(html[seo..content].contains("Не хватает alt и title"));
         assert!(html[content..general].contains("Слабый текст на главной"));
         assert!(html[general..].contains("Бесячие всплывающие окна"));
+    }
+
+    #[test]
+    fn links_become_clickable_and_grouped_pages_render_as_list() {
+        let linked = linkify_text("Пример: https://example.com/a; и ещё https://example.com/b.");
+        assert!(linked.contains(r#"<a href="https://example.com/a">https://example.com/a</a>;"#));
+        assert!(linked.contains(r#"<a href="https://example.com/b">https://example.com/b</a>."#));
+
+        let session = Session {
+            id: 1,
+            title: "example.com".into(),
+            domain: "example.com".into(),
+            start_url: "https://example.com/".into(),
+            created_at: "2026-12-24T10:00:00Z".into(),
+            updated_at: "2026-12-24T10:00:00Z".into(),
+            last_audit_status: None,
+            last_audit_at: None,
+            open_findings: 1,
+            excluded_sections: vec![],
+        };
+        let audit = AuditRow {
+            id: 1,
+            session_id: 1,
+            status: "complete".into(),
+            started_at: "2026-12-24T10:00:00Z".into(),
+            finished_at: None,
+            coverage: None,
+            summary: None,
+            error: None,
+        };
+        let finding = Finding {
+            id: 1,
+            session_id: 1,
+            fingerprint: "canonical_missing:site".into(),
+            check_id: "canonical_missing".into(),
+            category: "canonical".into(),
+            title: "Нет canonical".into(),
+            description: "На части страниц нет rel=canonical. Затронуто шаблонов: 2, страниц: 2."
+                .into(),
+            target: "/about, /contacts".into(),
+            evidence: json!({
+                "affected_pages": 2,
+                "templates": ["/about", "/contacts"],
+                "examples": [
+                    {"template": "/about", "detail": "rel=canonical отсутствует", "example": "https://example.com/about", "count": 1},
+                    {"template": "/contacts", "detail": "rel=canonical отсутствует", "example": "https://example.com/contacts", "count": 1}
+                ]
+            }),
+            recommendation: "Добавить абсолютный canonical.".into(),
+            priority: "important".into(),
+            assignees: vec!["programmer".into()],
+            confidence: "confirmed".into(),
+            status: "open".into(),
+            first_audit_id: Some(1),
+            last_audit_id: Some(1),
+            created_at: String::new(),
+            updated_at: String::new(),
+            run_status: None,
+        };
+        let html = render_report_html(&session, &audit, &json!({}), &[finding], true);
+        assert!(html.contains("Где смотреть"));
+        assert!(
+            html.contains(r#"<a href="https://example.com/about">https://example.com/about</a>"#)
+        );
+        assert!(html.contains(
+            r#"<a href="https://example.com/contacts">https://example.com/contacts</a>"#
+        ));
+        assert!(!html.contains("rel=canonical отсутствует"));
+        assert!(!html.contains("В проверенной выборке"));
     }
 
     #[test]

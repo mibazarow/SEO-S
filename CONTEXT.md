@@ -52,6 +52,7 @@ S-SEO-S/
   scripts/
     fetch-browser.sh      скачать chrome-headless-shell под платформу
     package-scrapling.sh  сборка standalone sidecar scrapling-mcp + браузеров
+    package-lighthouse.sh сборка локального Lighthouse (node + lighthouse)
   ui/                     Vite + TS UI (index.html, src/main.ts, src/markdown.ts, src/styles.css)
   src-tauri/
     Cargo.toml, tauri.conf.json, capabilities/default.json, icons/
@@ -60,6 +61,7 @@ S-SEO-S/
     resources/skills/     копия Skills/ для бандла
     resources/prompts/system.md
     resources/scrapling/  scrapling-mcp + browsers/ (Chromium) + README
+    resources/lighthouse/ node + node_modules/lighthouse для локального Lighthouse
     src/
       lib.rs / main.rs    Tauri setup, AppState, команды
       commands.rs         tauri-команды (сессии, чат, аудит, находки, документы, настройки, скиллы, компоненты)
@@ -90,8 +92,8 @@ cargo fmt --check                        # чисто
 # живые тесты (сеть + Chromium + Scrapling):
 cargo test live_audit_example_com -- --ignored --nocapture
 cargo test live_scrapling_lists_tools -- --ignored --nocapture
-# сборка приложения:
-cd .. && cargo tauri build --debug       # -> src-tauri/target/debug/bundle/macos/SEO-S.app + dmg
+# сборка приложения (только релиз, debug не собирать):
+cd .. && cargo tauri build               # -> src-tauri/target/release/bundle/macos/SEO-S.app + dmg
 ```
 Рабочая область по умолчанию `~/SEO-S_WORKAREA/` (можно задать `SEO_S_WORKAREA`).
 Секреты — `config/secrets.json` (0600), настройки — `config/settings.json`, БД — `data/app.db`.
@@ -119,10 +121,8 @@ cd .. && cargo tauri build --debug       # -> src-tauri/target/debug/bundle/maco
    хост на редиректе.
 3. `browser.rs:113` — Chromium не фильтрует приватные подресурсы (проверяется только URL
    навигации).
-4. `tools.rs:821` — `audit_full_scan` работает как `audit_start` с обычной выборкой, а не
-   полный обход.
-5. `tools.rs:1064` — `report_save_as` принимает произвольный `target_dir` из аргументов агента.
-6. `workspace.rs:198` — права 0600 на секреты только под Unix, на Windows ACL не ставятся.
+4. `tools.rs:1064` — `report_save_as` принимает произвольный `target_dir` из аргументов агента.
+5. `workspace.rs:198` — права 0600 на секреты только под Unix, на Windows ACL не ставятся.
 
 ## Что осталось / риски
 - Scrapling sidecar и браузеры Patchright собраны и встроены в поставку для macOS arm64;
@@ -136,8 +136,7 @@ cd .. && cargo tauri build --debug       # -> src-tauri/target/debug/bundle/maco
 - Крупные файлы `tools.rs`, `store.rs`, `analyzer.rs`, `agent.rs` не разбиты на подмодули.
 - `context.rs` больше не содержит сборку секций контекста из ТЗ (агент собирает промпт в
   `build_system_prompt`), это сознательное удаление мёртвого кода.
-- При ручном запуске: `cargo tauri build --debug` создаёт большой debug-бандл (~293 МБ `.app`,
-  ~128 МБ `.dmg`) — это нормально для debug.
+- Debug-сборку приложения не собирать; артефакты debug в `src-tauri/target/debug` не удалять.
 
 ## Правила/привычки работы с этим пользователем
 - Общение и комментарии в коде — по-русски; без иероглифов.

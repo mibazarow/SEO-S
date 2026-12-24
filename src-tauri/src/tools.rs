@@ -2,16 +2,17 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fs;
 use std::io::Read;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 
 use reqwest::Url;
 use serde_json::{json, Value};
 use tauri::AppHandle;
 
 use crate::analyzer::{analyze_html, check_sitemaps, fetch_robots, hash_short};
-use crate::audit::{compare_audits, run_audit, AuditSummary};
+use crate::audit::{compare_audits, run_audit_scoped, AuditSummary, FullScanOptions};
 use crate::browser;
 use crate::error::AppError;
+use crate::lighthouse;
 use crate::mcp::{self, McpManager};
 use crate::net::{fetch_html, fetch_url, UaProfile};
 use crate::report;
@@ -83,7 +84,12 @@ fn string_prop(description: &str) -> Value {
     json!({ "type": "string", "description": description })
 }
 
-fn tool_specs() -> Vec<ToolSpec> {
+fn tool_specs() -> &'static [ToolSpec] {
+    static TOOL_SPECS: OnceLock<Vec<ToolSpec>> = OnceLock::new();
+    TOOL_SPECS.get_or_init(build_tool_specs)
+}
+
+fn build_tool_specs() -> Vec<ToolSpec> {
     vec![
         ToolSpec {
             name: "tool_search",
@@ -124,7 +130,7 @@ fn tool_specs() -> Vec<ToolSpec> {
         },
         ToolSpec {
             name: "extern_check",
-            description: "Бесплатные внешние проверки URL: DNS, доступность, заголовки, редиректы, время ответа.",
+            description: "Внешняя проверка URL: доступность, HTTPS, заголовки, редиректы, время ответа.",
             schema: schema(json!({ "url": string_prop("Адрес сайта или страницы") }), &["url"]),
         },
         ToolSpec {
@@ -185,7 +191,7 @@ fn tool_specs() -> Vec<ToolSpec> {
         },
         ToolSpec {
             name: "audit_analyze_template",
-            description: "Получить собранные факты и контент страниц выбранного шаблона для анализа моделью.",
+            description: "Получить собранные факты и видимый текст страниц выбранного шаблона для анализа моделью.",
             schema: schema(json!({
                 "template": string_prop("Шаблон URL, например /product/:id"),
                 "limit": { "type": "integer", "minimum": 1, "maximum": 20 }
@@ -198,15 +204,25 @@ fn tool_specs() -> Vec<ToolSpec> {
         },
         ToolSpec {
             name: "audit_full_scan",
-            description: "Запустить полный обход сайта/раздела отдельной задачей (как новый аудит).",
+            description: "Запустить полный обход сайта или раздела: проверяет все найденные URL в области (до max_pages), а не выборку по шаблонам.",
             schema: schema(json!({
-                "url": string_prop("Необязательно: ссылка на сайт")
+                "url": string_prop("Необязательно: ссылка на сайт"),
+                "scope": string_prop("Необязательно: раздел или URL, например /catalog; пусто — весь сайт"),
+                "max_pages": { "type": "integer", "minimum": 1, "maximum": 2000 }
             }), &[]),
         },
         ToolSpec {
             name: "speed_measure",
-            description: "Замерить скорость страницы через Chromium: TTFB, загрузка, ресурсы, DOM.",
+            description: "Замерить скорость страницы через Chromium: TTFB, first paint, FCP, LCP, CLS, TBT, DOMContentLoaded, load, ресурсы, DOM (лабораторные метрики).",
             schema: schema(json!({ "url": string_prop("Адрес страницы") }), &["url"]),
+        },
+        ToolSpec {
+            name: "lighthouse_audit",
+            description: "Запустить Lighthouse локально через встроенный Chromium, без серверов Google: оценки Performance/Accessibility/Best Practices/SEO, LCP/CLS/TBT, возможности ускорения и провалы SEO.",
+            schema: schema(json!({
+                "url": string_prop("Адрес страницы"),
+                "strategy": { "type": "string", "enum": ["mobile", "desktop"], "description": "Режим: mobile (по умолчанию) или desktop" }
+            }), &["url"]),
         },
         ToolSpec {
             name: "issue_create",
@@ -220,9 +236,9 @@ fn tool_specs() -> Vec<ToolSpec> {
                 "assignees": { "type": "array", "items": { "type": "string", "enum": ["programmer", "copywriter", "content_manager", "marketer", "owner"] } },
                 "category": { "type": "string", "description": "Тип работы для структуры отчёта: technical, seo_programmer, content, design/ux" },
                 "check_id": { "type": "string" },
-                "evidence": { "type": "object" },
+                "evidence": { "type": ["object", "string"] },
                 "confidence": { "type": "string", "enum": ["confirmed", "hypothesis"] }
-            }), &["title", "description", "target", "recommendation", "priority", "assignees"]),
+            }), &["title", "description", "target", "recommendation", "priority", "assignees", "category", "evidence"]),
         },
         ToolSpec {
             name: "issue_update",
@@ -235,7 +251,8 @@ fn tool_specs() -> Vec<ToolSpec> {
                 "recommendation": { "type": "string" },
                 "priority": { "type": "string", "enum": ["blocker", "important", "nice_to_have"] },
                 "assignees": { "type": "array", "items": { "type": "string" } },
-                "evidence": { "type": "object" },
+                "category": { "type": "string", "description": "Тип работы для структуры отчёта: technical, seo_programmer, content, design/ux" },
+                "evidence": { "type": ["object", "string"] },
                 "confidence": { "type": "string", "enum": ["confirmed", "hypothesis"] },
                 "status": { "type": "string", "enum": ["open", "fixed", "ignored"] }
             }), &["id"]),
@@ -445,6 +462,7 @@ pub const CORE_TOOLS: &[&str] = &[
     "audit_analyze_template",
     "audit_recheck_issues",
     "speed_measure",
+    "lighthouse_audit",
     "issue_create",
     "issue_update",
     "issue_list",
@@ -474,18 +492,18 @@ pub const CORE_TOOLS: &[&str] = &[
 ];
 
 pub fn find_spec(name: &str) -> Option<ToolSpec> {
-    tool_specs().into_iter().find(|spec| spec.name == name)
+    tool_specs().iter().find(|spec| spec.name == name).cloned()
 }
 
 pub fn tool_schemas_for(open: &BTreeSet<String>) -> Vec<(String, String, Value)> {
     tool_specs()
-        .into_iter()
+        .iter()
         .filter(|spec| open.contains(spec.name))
         .map(|spec| {
             (
                 spec.name.to_string(),
                 spec.description.to_string(),
-                spec.schema,
+                spec.schema.clone(),
             )
         })
         .collect()
@@ -494,11 +512,12 @@ pub fn tool_schemas_for(open: &BTreeSet<String>) -> Vec<(String, String, Value)>
 pub fn search_catalog(query: &str, limit: usize) -> Vec<ToolSpec> {
     let query = query.trim().to_lowercase();
     let mut items: Vec<ToolSpec> = tool_specs()
-        .into_iter()
+        .iter()
         .filter(|spec| {
             spec.name.to_lowercase().contains(&query)
                 || spec.description.to_lowercase().contains(&query)
         })
+        .cloned()
         .collect();
     items.truncate(limit);
     items
@@ -537,6 +556,7 @@ where
 async fn ensure_audit_running(
     ctx: &ToolCallContext,
     url_override: Option<String>,
+    full_scan: Option<FullScanOptions>,
 ) -> Result<AuditSummary, AppError> {
     let mut session = ctx.store.get_session(ctx.session_id)?;
     if let Some(url) = url_override {
@@ -556,7 +576,7 @@ async fn ensure_audit_running(
     let audit = ctx.store.create_audit(ctx.session_id)?;
     let token = Arc::new(AtomicBool::new(false));
     ctx.audits.lock().unwrap().insert(audit.id, token.clone());
-    let result = run_audit(
+    let result = run_audit_scoped(
         ctx.workarea.clone(),
         ctx.store.clone(),
         ctx.mcp.clone(),
@@ -564,6 +584,7 @@ async fn ensure_audit_running(
         ctx.session_id,
         audit.id,
         token,
+        full_scan,
     )
     .await;
     ctx.audits.lock().unwrap().remove(&audit.id);
@@ -847,7 +868,15 @@ async fn execute_inner(
         }
         "audit_start" | "audit_full_scan" => {
             let url = str_arg(&args, "url").map(str::to_string);
-            let summary = ensure_audit_running(ctx, url).await?;
+            let full_scan = if name == "audit_full_scan" {
+                Some(FullScanOptions {
+                    scope: str_arg(&args, "scope").map(str::to_string),
+                    max_pages: int_arg(&args, "max_pages").unwrap_or(500).clamp(1, 2000) as usize,
+                })
+            } else {
+                None
+            };
+            let summary = ensure_audit_running(ctx, url, full_scan).await?;
             let mut data = serde_json::to_value(&summary)?;
             let mut findings = ctx.store.findings_for_run(summary.audit_id)?;
             findings.sort_by_key(|finding| match finding.priority.as_str() {
@@ -921,21 +950,62 @@ async fn execute_inner(
                 None => return Err(AppError::Tool("аудита ещё нет".into())),
             };
             let pages = ctx.store.list_audit_pages(audit_id)?;
-            let selected: Vec<Value> = pages
+            let selected: Vec<_> = pages
                 .into_iter()
                 .filter(|page| page.template == template)
                 .take(limit)
+                .collect();
+            let text_limit = (12_000 / selected.len().max(1)).clamp(1500, 4000);
+            let pages_json: Vec<Value> = selected
+                .iter()
                 .map(|page| {
+                    let facts = &page.facts;
+                    let text = facts
+                        .get("text_sample")
+                        .and_then(Value::as_str)
+                        .unwrap_or("");
                     json!({
                         "url": page.url,
                         "status": page.status_code,
                         "rendered": page.rendered,
-                        "facts": page.facts
+                        "title": facts.get("title"),
+                        "meta_description": facts.get("meta_description"),
+                        "meta_robots": facts.get("meta_robots"),
+                        "x_robots_tag": facts.get("x_robots_tag"),
+                        "canonical": facts.get("canonical"),
+                        "lang": facts.get("lang"),
+                        "viewport": facts.get("viewport"),
+                        "h1": facts.get("h1"),
+                        "h2_count": facts.get("h2_count"),
+                        "word_count": facts.get("word_count"),
+                        "images_total": facts.get("images_total"),
+                        "images_no_alt": facts.get("images_no_alt"),
+                        "has_og": facts.get("has_og"),
+                        "has_twitter": facts.get("has_twitter"),
+                        "jsonld_types": facts.get("jsonld_types"),
+                        "hreflang": facts.get("hreflang"),
+                        "elapsed_ms": facts.get("elapsed_ms"),
+                        "js_heavy": facts.get("js_heavy"),
+                        "text": text.chars().take(text_limit).collect::<String>(),
+                        "text_truncated": text.chars().count() > text_limit,
+                        "internal_links_count": facts
+                            .get("internal_links")
+                            .and_then(Value::as_array)
+                            .map(Vec::len)
+                            .unwrap_or(0),
+                        "internal_links_sample": facts
+                            .get("internal_links")
+                            .and_then(Value::as_array)
+                            .map(|items| items.iter().take(15).cloned().collect::<Vec<_>>()),
+                        "external_links_sample": facts
+                            .get("external_links")
+                            .and_then(Value::as_array)
+                            .map(|items| items.iter().take(10).cloned().collect::<Vec<_>>())
                     })
                 })
                 .collect();
             Ok(ToolOutcome::ok(
-                json!({"template": template, "pages": selected}),
+                json!({"template": template, "pages": pages_json}),
             ))
         }
         "audit_recheck_issues" => {
@@ -960,6 +1030,40 @@ async fn execute_inner(
             let u = url.clone();
             let metrics = blocking(move || browser::metrics(&u)).await?;
             Ok(ToolOutcome::ok(serde_json::to_value(&metrics)?))
+        }
+        "lighthouse_audit" => {
+            let url = require_str(&args, "url")?;
+            let strategy = str_arg(&args, "strategy").unwrap_or("mobile").to_string();
+            let dir = ctx.workarea.session_dir(ctx.session_id).join("lighthouse");
+            let stamp: String = crate::store::now_iso()
+                .chars()
+                .filter(|ch| ch.is_ascii_alphanumeric())
+                .collect();
+            let file = dir.join(format!(
+                "lighthouse-{}-{}.json",
+                crate::analyzer::hash_short(&format!("{url}:{strategy}")),
+                stamp
+            ));
+            let mut summary = lighthouse::run(&url, &strategy, &file).await?;
+            let size = fs::metadata(&file)
+                .map(|meta| meta.len() as i64)
+                .unwrap_or(0);
+            let audit_id = ctx
+                .store
+                .latest_audit(ctx.session_id)?
+                .map(|audit| audit.id);
+            let artifact = ctx.store.add_artifact(
+                audit_id,
+                Some(ctx.session_id),
+                "lighthouse_json",
+                &file.to_string_lossy(),
+                size,
+                None,
+            )?;
+            if let Some(object) = summary.as_object_mut() {
+                object.insert("artifact_id".into(), json!(artifact.id));
+            }
+            Ok(ToolOutcome::ok(summary))
         }
         "issue_create" => {
             let title = require_str(&args, "title")?;
@@ -1026,7 +1130,9 @@ async fn execute_inner(
             let new = NewFinding {
                 fingerprint: finding.fingerprint.clone(),
                 check_id: finding.check_id.clone(),
-                category: finding.category.clone(),
+                category: str_arg(&args, "category")
+                    .unwrap_or(&finding.category)
+                    .to_string(),
                 title: str_arg(&args, "title")
                     .unwrap_or(&finding.title)
                     .to_string(),
@@ -1105,9 +1211,10 @@ async fn execute_inner(
             let workarea = ctx.workarea.clone();
             let store = ctx.store.clone();
             let session_id = ctx.session_id;
-            let doc =
-                blocking(move || report::generate_report(&workarea, &store, session_id, audit_id))
-                    .await?;
+            let doc = blocking(move || {
+                report::generate_report(&workarea, &store, session_id, audit_id, true)
+            })
+            .await?;
             let mut outcome = ToolOutcome::ok(serde_json::to_value(&doc)?);
             outcome.attachments.push(doc.id);
             Ok(outcome)
@@ -1588,7 +1695,7 @@ mod tests {
     fn all_specs_have_unique_names_and_valid_schemas() {
         let specs = tool_specs();
         let mut names = BTreeSet::new();
-        for spec in &specs {
+        for spec in specs {
             assert!(names.insert(spec.name), "дубль инструмента {}", spec.name);
             assert!(
                 spec.schema.get("type").is_some(),

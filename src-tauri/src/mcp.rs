@@ -275,7 +275,9 @@ impl McpManager {
             let client = start_scrapling(&path)?;
             *guard = Some(client);
         }
-        let client = guard.as_mut().unwrap();
+        let client = guard
+            .as_mut()
+            .ok_or_else(|| AppError::Tool("MCP Scrapling не запущен".into()))?;
         let result = client.request(method, params);
         if result.is_err() {
             // При сбое перезапустим клиент при следующем вызове.
@@ -294,7 +296,10 @@ impl McpManager {
                 .ok_or_else(|| AppError::Tool("встроенный MCP Scrapling не найден".into()))?;
             *guard = Some(start_scrapling(&path)?);
         }
-        guard.as_mut().unwrap().list_tools()
+        guard
+            .as_mut()
+            .ok_or_else(|| AppError::Tool("MCP Scrapling не запущен".into()))?
+            .list_tools()
     }
 
     pub fn scrapling_call(
