@@ -122,7 +122,7 @@ fn build_tool_specs() -> Vec<ToolSpec> {
         },
         ToolSpec {
             name: "page_inspect",
-            description: "Разобрать HTML страницы: title, description, H1, canonical, разметка, ссылки, картинки, контент.",
+            description: "Разобрать HTML страницы: title, description, H1, canonical, структурированная разметка (JSON-LD, Microdata, RDFa), ссылки, картинки, контент.",
             schema: schema(json!({
                 "url": string_prop("Адрес страницы"),
                 "render": { "type": "boolean", "description": "Рендерить JS через Chromium" }
@@ -982,7 +982,16 @@ async fn execute_inner(
                         "images_no_alt": facts.get("images_no_alt"),
                         "has_og": facts.get("has_og"),
                         "has_twitter": facts.get("has_twitter"),
+                        "jsonld_count": facts.get("jsonld_count"),
+                        "jsonld_invalid": facts.get("jsonld_invalid"),
                         "jsonld_types": facts.get("jsonld_types"),
+                        "jsonld_issues": facts.get("jsonld_issues"),
+                        "microdata_count": facts.get("microdata_count"),
+                        "microdata_types": facts.get("microdata_types"),
+                        "rdfa_count": facts.get("rdfa_count"),
+                        "rdfa_types": facts.get("rdfa_types"),
+                        "structured_data_types": facts.get("structured_data_types"),
+                        "structured_data_formats": facts.get("structured_data_formats"),
                         "hreflang": facts.get("hreflang"),
                         "elapsed_ms": facts.get("elapsed_ms"),
                         "js_heavy": facts.get("js_heavy"),

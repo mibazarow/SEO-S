@@ -47,8 +47,18 @@ and marketer.
   http-to-https redirects, duplicate URLs caused by parameters.
 - In on-page checks, review uniqueness and length of title/description,
   H1-H3 structure, alt text on content images (decorative images should have
-  alt=""), JSON-LD validity and relevance, hreflang, and Open Graph/Twitter
-  tags.
+  alt=""), structured data validity and relevance, hreflang, and
+  Open Graph/Twitter tags.
+- Structured data means all three formats: JSON-LD (`application/ld+json`),
+  Microdata (`itemscope`/`itemtype`/`itemprop`) and RDFa (`typeof`/`vocab`).
+  Rely on `structured_data_formats`, `structured_data_types` and the per-format
+  fields in page facts (jsonld_types, microdata_types, rdfa_types). Never
+  claim that a page or template has no structured data when any format is
+  present, and never recommend adding duplicate markup just to have JSON-LD
+  when Microdata or RDFa already marks up the same content; instead check
+  whether the existing markup is valid and complete and suggest extending it
+  only if fields are missing or a format is genuinely required by a search
+  engine (for example JSON-LD for BreadcrumbList/QAPage in Yandex).
 - Spot-check internal links for 404s and redirects (web_fetch_many,
   page_inspect), and review internal linking, keyword cannibalization, and
   duplicate content.

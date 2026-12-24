@@ -60,6 +60,20 @@ pub struct PageFacts {
     pub jsonld_types: Vec<String>,
     #[serde(default)]
     pub jsonld_issues: Vec<String>,
+    #[serde(default)]
+    pub microdata_count: usize,
+    #[serde(default)]
+    pub microdata_types: Vec<String>,
+    #[serde(default)]
+    pub rdfa_count: usize,
+    #[serde(default)]
+    pub rdfa_types: Vec<String>,
+    /// Все типы структурированных данных на странице: JSON-LD, Microdata и RDFa.
+    #[serde(default)]
+    pub structured_data_types: Vec<String>,
+    /// Форматы структурированных данных: "json-ld", "microdata", "rdfa".
+    #[serde(default)]
+    pub structured_data_formats: Vec<String>,
     pub hreflang: Vec<(String, String)>,
     pub has_analytics: bool,
     pub js_heavy: bool,
@@ -248,6 +262,70 @@ pub fn analyze_html(
         }
     }
 
+    // Microdata: itemscope/itemtype/itemprop.
+    let mut microdata_count = 0;
+    let mut microdata_types = Vec::new();
+    if let Some(selector) = select("[itemscope]") {
+        for element in document.select(&selector) {
+            microdata_count += 1;
+            if let Some(itemtype) = element.value().attr("itemtype") {
+                for token in itemtype.split_whitespace() {
+                    push_schema_type(&mut microdata_types, token);
+                }
+            }
+        }
+    }
+    // Если itemtype указан без itemscope, это тоже разметка — не теряем тип.
+    if let Some(selector) = select("[itemtype]") {
+        for element in document.select(&selector) {
+            if element.value().attr("itemscope").is_none() {
+                if let Some(itemtype) = element.value().attr("itemtype") {
+                    for token in itemtype.split_whitespace() {
+                        push_schema_type(&mut microdata_types, token);
+                    }
+                }
+            }
+        }
+    }
+
+    // RDFa: typeof (обычно вместе с vocab="https://schema.org/").
+    let mut rdfa_count = 0;
+    let mut rdfa_types = Vec::new();
+    if let Some(selector) = select("[typeof]") {
+        for element in document.select(&selector) {
+            let Some(typeof_attr) = element.value().attr("typeof") else {
+                continue;
+            };
+            let tokens: Vec<&str> = typeof_attr.split_whitespace().collect();
+            if tokens.is_empty() {
+                continue;
+            }
+            rdfa_count += 1;
+            for token in tokens {
+                push_schema_type(&mut rdfa_types, token);
+            }
+        }
+    }
+
+    let mut structured_data_formats = Vec::new();
+    if jsonld_count > 0 {
+        structured_data_formats.push("json-ld".to_string());
+    }
+    if microdata_count > 0 || !microdata_types.is_empty() {
+        structured_data_formats.push("microdata".to_string());
+    }
+    if rdfa_count > 0 {
+        structured_data_formats.push("rdfa".to_string());
+    }
+    let mut structured_data_types = Vec::new();
+    for kind in jsonld_types
+        .iter()
+        .chain(microdata_types.iter())
+        .chain(rdfa_types.iter())
+    {
+        push_unique_type(&mut structured_data_types, kind);
+    }
+
     let mut hreflang = Vec::new();
     if let Some(selector) = select("link[rel='alternate'][hreflang]") {
         for element in document.select(&selector) {
@@ -319,6 +397,12 @@ pub fn analyze_html(
         jsonld_invalid,
         jsonld_types,
         jsonld_issues,
+        microdata_count,
+        microdata_types,
+        rdfa_count,
+        rdfa_types,
+        structured_data_types,
+        structured_data_formats,
         hreflang,
         has_analytics,
         js_heavy,
@@ -576,6 +660,24 @@ fn looks_like_not_found_page(page: &PageFacts) -> bool {
         || head.contains("страница не существует")
         || head.contains("page not found")
         || head.contains("not found")
+}
+
+fn push_unique_type(out: &mut Vec<String>, kind: &str) {
+    if !kind.is_empty() && !out.iter().any(|existing| existing == kind) {
+        out.push(kind.to_string());
+    }
+}
+
+/// Приводит https://schema.org/Article, schema:Article и Article к одному виду.
+fn push_schema_type(out: &mut Vec<String>, raw: &str) {
+    let token = raw.trim().trim_end_matches('/');
+    if token.is_empty() {
+        return;
+    }
+    let short = token.rsplit(['/', '#', ':']).next().unwrap_or(token).trim();
+    if !short.is_empty() {
+        push_unique_type(out, short);
+    }
 }
 
 fn collect_jsonld_types(value: &Value, out: &mut Vec<String>) {
@@ -1781,6 +1883,59 @@ mod tests {
         assert_eq!(
             facts.external_links,
             vec!["https://external.example/".to_string()]
+        );
+        assert_eq!(facts.structured_data_types, vec!["Product".to_string()]);
+        assert_eq!(facts.structured_data_formats, vec!["json-ld".to_string()]);
+    }
+
+    #[test]
+    fn detects_microdata_and_rdfa_structured_data() {
+        let html = r#"<html lang="ru"><head>
+            <title>Статья с микроразметкой</title>
+            <meta name="description" content="Описание статьи с микроданными для проверки распознавания структурированных данных.">
+            <meta name="viewport" content="width=device-width">
+        </head><body>
+            <article itemscope itemtype="https://schema.org/Article">
+                <h1 itemprop="headline">Заголовок статьи</h1>
+                <time itemprop="datePublished" datetime="2026-01-01">1 января</time>
+                <div itemprop="author" itemscope itemtype="http://schema.org/Person">
+                    <span itemprop="name">Автор</span>
+                </div>
+            </article>
+            <div vocab="https://schema.org/" typeof="schema:BreadcrumbList">
+                <span property="name">Главная</span>
+            </div>
+            <p>Полезный текст страницы с несколькими словами для проверки объёма.</p>
+        </body></html>"#;
+        let facts = analyze_html(
+            &base(),
+            "https://example.com/blog/post",
+            "https://example.com/blog/post",
+            200,
+            html,
+            100,
+            false,
+        );
+        assert_eq!(facts.jsonld_count, 0);
+        assert!(facts.jsonld_types.is_empty());
+        assert_eq!(facts.microdata_count, 2);
+        assert_eq!(
+            facts.microdata_types,
+            vec!["Article".to_string(), "Person".to_string()]
+        );
+        assert_eq!(facts.rdfa_count, 1);
+        assert_eq!(facts.rdfa_types, vec!["BreadcrumbList".to_string()]);
+        assert_eq!(
+            facts.structured_data_formats,
+            vec!["microdata".to_string(), "rdfa".to_string()]
+        );
+        assert_eq!(
+            facts.structured_data_types,
+            vec![
+                "Article".to_string(),
+                "Person".to_string(),
+                "BreadcrumbList".to_string()
+            ]
         );
     }
 
