@@ -43,6 +43,7 @@ fn init_state(app: &tauri::App) -> Result<AppState, AppError> {
     workarea.ensure()?;
     let store = Arc::new(Store::open(&workarea.db_path(), &workarea.backups_dir())?);
     let aborted = store.mark_running_audits_aborted().unwrap_or(0);
+    let _ = store.mark_running_tasks_aborted();
     if aborted > 0 {
         workarea.log(&format!(
             "прервано незавершённых аудитов при старте: {aborted}"

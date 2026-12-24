@@ -679,6 +679,9 @@ async fn run_loop(
         if cancel.load(Ordering::SeqCst) {
             return Err(AppError::Cancelled);
         }
+        if store.get_session(session_id).is_err() {
+            return Err(AppError::State("сессия удалена".into()));
+        }
         prune_history(&mut history);
         // Пересобираем системный промпт с актуальной сводкой/находками, если что-то изменилось.
         let system_now =

@@ -1747,6 +1747,9 @@ async fn run_audit_inner(
     let mut fetch_errors = Vec::new();
     for url in &sample {
         cancelled(&cancel)?;
+        if store.get_session(session_id).is_err() {
+            return Err(AppError::State("сессия удалена".into()));
+        }
         if let Some(delay) = robots.crawl_delay {
             if delay > 0.0 && !cache.contains_key(url.as_str()) {
                 tokio::time::sleep(std::time::Duration::from_secs_f32(delay.min(3.0))).await;
@@ -2008,6 +2011,9 @@ async fn run_audit_inner(
     )
     .await;
     deterministic.extend(extra_findings);
+    if store.get_session(session_id).is_err() {
+        return Err(AppError::State("сессия удалена".into()));
+    }
     if !blocked_by_robots.is_empty() {
         let examples: Vec<&String> = blocked_by_robots.iter().take(20).collect();
         deterministic.push(finding_link(

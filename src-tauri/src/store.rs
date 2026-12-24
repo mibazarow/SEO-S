@@ -408,6 +408,16 @@ impl Store {
     ) -> Result<MessageRecord, AppError> {
         let now = now_iso();
         let conn = self.lock()?;
+        let exists: Option<i64> = conn
+            .query_row(
+                "SELECT id FROM session WHERE id = ?1",
+                [session_id],
+                |row| row.get(0),
+            )
+            .optional()?;
+        if exists.is_none() {
+            return Err(AppError::State(format!("сессия {session_id} не найдена")));
+        }
         conn.execute(
             "INSERT INTO message (session_id, role, content, tool_calls, tool_call_id, tool_name, reasoning, created_at)
              VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
@@ -538,6 +548,15 @@ impl Store {
     pub fn mark_running_audits_aborted(&self) -> Result<usize, AppError> {
         let changed = self.lock()?.execute(
             "UPDATE audit SET status = 'aborted', finished_at = ?1, error = 'приложение было закрыто во время аудита'
+             WHERE status = 'running'",
+            [now_iso()],
+        )?;
+        Ok(changed)
+    }
+
+    pub fn mark_running_tasks_aborted(&self) -> Result<usize, AppError> {
+        let changed = self.lock()?.execute(
+            "UPDATE task SET status = 'error', error = 'приложение было закрыто во время задачи', finished_at = ?1
              WHERE status = 'running'",
             [now_iso()],
         )?;
@@ -1669,6 +1688,18 @@ mod tests {
         assert_eq!(store.message_documents(second.id).unwrap()[0].id, doc.id);
         store.delete_session(session.id).unwrap();
         assert!(store.list_sessions().unwrap().is_empty());
+        assert!(store
+            .add_message(
+                session.id,
+                "assistant",
+                "осиротевшее",
+                None,
+                None,
+                None,
+                None
+            )
+            .is_err());
+        assert!(store.recent_messages(session.id, 10).unwrap().is_empty());
         let _ = std::fs::remove_dir_all(dir);
     }
 }

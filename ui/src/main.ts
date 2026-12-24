@@ -153,7 +153,8 @@ const STATE = {
   auditRunning: false,
   currentAuditId: null as number | null,
   currentTaskId: null as number | null,
-  chatBusy: false,
+  busySessions: new Set<number>(),
+  sessionTasks: new Map<number, number>(),
   uploading: false,
   streamText: "",
   pendingAttachments: [] as DocumentRow[],
@@ -201,6 +202,14 @@ function toast(text: string, kind: "info" | "error" = "info"): void {
   toastTimer = window.setTimeout(() => {
     node.hidden = true;
   }, 4200);
+}
+
+function isSessionBusy(sessionId: number | null | undefined): boolean {
+  return sessionId != null && STATE.busySessions.has(sessionId);
+}
+
+function isCurrentBusy(): boolean {
+  return isSessionBusy(STATE.session?.id);
 }
 
 function createSelect(rootId: string): ModelSelectControl {
@@ -511,9 +520,13 @@ function switchTab(tab: string): void {
 
 async function listenEvents(): Promise<void> {
   await listen<StartedPayload>("chat-started", (event) => {
-    STATE.currentTaskId = event.payload.task_id;
-    setChatBusy(true);
-    el("chat-status").textContent = "Агент работает…";
+    const sessionId = event.payload.session_id;
+    STATE.sessionTasks.set(sessionId, event.payload.task_id);
+    setChatBusy(true, sessionId);
+    if (STATE.session?.id === sessionId) {
+      STATE.currentTaskId = event.payload.task_id;
+      el("chat-status").textContent = "Агент работает…";
+    }
   });
   await listen<DeltaPayload>("chat-delta", (event) => {
     if (!STATE.session || event.payload.session_id !== STATE.session.id) return;
@@ -535,15 +548,17 @@ async function listenEvents(): Promise<void> {
     activity.textContent = `Инструмент ${event.payload.name}: ${statusLabel}${detail}`;
   });
   await listen<DonePayload>("chat-done", (event) => {
-    if (STATE.session && event.payload.session_id === STATE.session.id) {
+    const sessionId = event.payload.session_id;
+    STATE.sessionTasks.delete(sessionId);
+    setChatBusy(false, sessionId);
+    if (STATE.session && sessionId === STATE.session.id) {
       void loadSessions();
       if (document.getElementById("tab-findings")?.classList.contains("active")) {
         void loadFindingsTab();
       }
     }
-    if (!STATE.session || event.payload.session_id !== STATE.session.id) return;
+    if (!STATE.session || sessionId !== STATE.session.id) return;
     STATE.currentTaskId = event.payload.task_id;
-    setChatBusy(false);
     el("stream-bubble").hidden = true;
     STATE.streamText = "";
     if (event.payload.error) {
@@ -558,6 +573,7 @@ async function listenEvents(): Promise<void> {
   });
   await listen<AuditEvent>("audit-event", (event) => {
     const payload = event.payload;
+    if (!STATE.session || payload.session_id !== STATE.session.id) return;
     const panel = el("audit-panel");
     if (payload.status === "running") {
       STATE.auditRunning = true;
@@ -569,9 +585,6 @@ async function listenEvents(): Promise<void> {
       el("audit-current-url").textContent = payload.current_url || "";
       const percent = payload.found > 0 ? Math.min(100, Math.round((payload.checked / payload.found) * 100)) : 8;
       el("audit-progress-bar").style.width = `${Math.max(percent, 4)}%`;
-      if (STATE.session && payload.session_id === STATE.session.id) {
-        setChatBusy(true);
-      }
     } else {
       STATE.auditRunning = false;
       STATE.currentAuditId = null;
@@ -689,14 +702,35 @@ function renderSessions(): void {
 async function deleteSession(session: Session): Promise<void> {
   if (!window.confirm(`Удалить сессию «${session.title}» со всеми аудитами, находками и PDF?`)) return;
   try {
+    const taskId = STATE.sessionTasks.get(session.id);
+    if (taskId) {
+      try {
+        await invoke("chat_cancel", { taskId });
+      } catch {
+        /* задача уже завершилась */
+      }
+      STATE.sessionTasks.delete(session.id);
+    }
+    if (STATE.session?.id === session.id && STATE.currentAuditId) {
+      try {
+        await invoke("audit_cancel", { auditId: STATE.currentAuditId });
+      } catch {
+        /* аудит уже завершился */
+      }
+    }
+    STATE.busySessions.delete(session.id);
     await invoke("session_delete", { sessionId: session.id });
     if (STATE.session?.id === session.id) {
       STATE.session = null;
+      STATE.currentTaskId = null;
+      STATE.currentAuditId = null;
       STATE.pendingAttachments = [];
       clearMessages();
       el("stream-bubble").hidden = true;
       el("activity").hidden = true;
+      el("audit-panel").hidden = true;
       renderPendingAttachments();
+      updateChatControls();
     }
     await loadSessions();
     if (!STATE.session && STATE.sessions.length > 0) {
@@ -713,11 +747,12 @@ async function deleteSession(session: Session): Promise<void> {
 async function selectSession(session: Session): Promise<void> {
   STATE.session = session;
   STATE.currentAuditId = null;
-  STATE.currentTaskId = null;
+  STATE.currentTaskId = STATE.sessionTasks.get(session.id) ?? null;
   STATE.streamText = "";
   STATE.pendingAttachments = [];
   el("stream-bubble").hidden = true;
   el("activity").hidden = true;
+  el("audit-panel").hidden = true;
   renderSessions();
   renderPendingAttachments();
   updateHeader();
@@ -839,22 +874,29 @@ function selectedExcludedSections(): string[] {
 function updateChatControls(): void {
   const hasModel = Boolean(STATE.settings?.model);
   const canUseChat = Boolean(STATE.session) && hasModel;
-  const busy = STATE.chatBusy || STATE.uploading;
+  const currentBusy = isCurrentBusy();
+  const busy = currentBusy || STATE.uploading;
+  el("chat-stop").hidden = !currentBusy;
   el<HTMLButtonElement>("chat-send").disabled = !canUseChat || busy;
   el<HTMLButtonElement>("chat-attach").disabled = !canUseChat || busy;
   el<HTMLTextAreaElement>("chat-input").disabled = !canUseChat;
   if (STATE.uploading) {
     el("chat-status").textContent = "Загружаем документ…";
-  } else if (!STATE.chatBusy) {
+  } else if (currentBusy) {
+    el("chat-status").textContent = "Агент работает…";
+  } else {
     el("chat-status").textContent = "";
   }
 }
 
-function setChatBusy(busy: boolean): void {
-  STATE.chatBusy = busy;
-  el("chat-stop").hidden = !busy;
-  if (busy) el("chat-status").textContent = "Агент работает…";
-  updateChatControls();
+function setChatBusy(busy: boolean, sessionId: number | null = STATE.session?.id ?? null): void {
+  if (sessionId != null) {
+    if (busy) STATE.busySessions.add(sessionId);
+    else STATE.busySessions.delete(sessionId);
+  }
+  if (sessionId == null || STATE.session?.id === sessionId) {
+    updateChatControls();
+  }
 }
 
 // --- сообщения и документы в чате ---
@@ -994,7 +1036,7 @@ function renderPendingAttachments(): void {
 }
 
 async function attachFiles(): Promise<void> {
-  if (!STATE.session || STATE.chatBusy || STATE.uploading) return;
+  if (!STATE.session || isCurrentBusy() || STATE.uploading) return;
   let selected: string | string[] | null = null;
   try {
     const result = await open({ multiple: true, directory: false, title: "Прикрепить документ" });
@@ -1028,7 +1070,7 @@ async function attachFiles(): Promise<void> {
 async function sendMessage(text: string, attachments: DocumentRow[] = []): Promise<void> {
   let clean = text.trim();
   if (!clean && attachments.length === 0) return;
-  if (!STATE.session || STATE.chatBusy || STATE.uploading) return;
+  if (!STATE.session || isCurrentBusy() || STATE.uploading) return;
   const sessionId = STATE.session.id;
   if (!clean) clean = "Я прикрепил документ. Разбери его и уточни, что с ним нужно сделать.";
   const box = el("messages-inner");
@@ -1037,7 +1079,7 @@ async function sendMessage(text: string, attachments: DocumentRow[] = []): Promi
   STATE.streamText = "";
   el("stream-bubble").hidden = true;
   el("stream-bubble").innerHTML = "";
-  setChatBusy(true);
+  setChatBusy(true, sessionId);
   try {
     await invoke("chat_send", {
       sessionId,
@@ -1058,10 +1100,12 @@ async function sendMessage(text: string, attachments: DocumentRow[] = []): Promi
       renderPendingAttachments();
     }
   } finally {
-    setChatBusy(false);
-    el("stream-bubble").hidden = true;
-    STATE.streamText = "";
-    await loadMessages();
+    setChatBusy(false, sessionId);
+    if (STATE.session?.id === sessionId) {
+      el("stream-bubble").hidden = true;
+      STATE.streamText = "";
+      await loadMessages();
+    }
   }
 }
 
@@ -1597,7 +1641,7 @@ document.addEventListener("keydown", (event) => {
     const text = input.value;
     const attachments = [...STATE.pendingAttachments];
     if (!text.trim() && attachments.length === 0) return;
-    if (!STATE.session || STATE.chatBusy || STATE.uploading) return;
+    if (!STATE.session || isCurrentBusy() || STATE.uploading) return;
     input.value = "";
     STATE.pendingAttachments = [];
     renderPendingAttachments();
