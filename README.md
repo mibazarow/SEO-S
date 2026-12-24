@@ -27,7 +27,14 @@
 [![Сайт](https://img.shields.io/badge/сайт-bazarow.ru-informational?style=flat-square&logo=safari&logoColor=white)](https://bazarow.ru/)
 [![Версия](https://img.shields.io/badge/версия-1.0.0-blue?style=flat-square)](#)
 
-Версия: **1.0.0** · Платформа: macOS · Интерфейс: русский · Сайт автора: [bazarow.ru](https://bazarow.ru/)
+Версия: **1.0.0** · Платформы: macOS и Windows · Интерфейс: русский · Сайт автора: [bazarow.ru](https://bazarow.ru/)
+
+## Скачать
+
+Готовые сборки — в разделе [Releases](https://github.com/mibazarow/SEO-S/releases/latest):
+
+- **macOS (Apple Silicon):** [SEO-S_1.0.0_aarch64.dmg](https://github.com/mibazarow/SEO-S/releases/download/v1.0.0/SEO-S_1.0.0_aarch64.dmg)
+- **Windows 10/11 (x64):** [SEO-S_1.0.0_x64-setup.exe](https://github.com/mibazarow/SEO-S/releases/download/v1.0.0/SEO-S_1.0.0_x64-setup.exe)
 
 ![Диалог с агентом после завершения аудита](docs/screenshots/01-chat.png)
 
