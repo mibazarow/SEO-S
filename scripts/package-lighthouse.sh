@@ -5,7 +5,11 @@ set -euo pipefail
 
 root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 target="$root/src-tauri/resources/lighthouse"
-node_src="${NODE_BINARY:-$(command -v node || true)}"
+node_src="${NODE_BINARY:-$(command -v node.exe || command -v node || true)}"
+node_name="node"
+case "$(uname -s)" in
+  MINGW*|MSYS*|CYGWIN*) node_name="node.exe" ;;
+esac
 
 if [ -z "$node_src" ] || [ ! -x "$node_src" ]; then
   echo "Не найден node. Установите Node.js или задайте NODE_BINARY." >&2
@@ -13,9 +17,9 @@ if [ -z "$node_src" ] || [ ! -x "$node_src" ]; then
 fi
 
 mkdir -p "$target"
-if [ ! -x "$target/node" ] || [ "${1:-}" = "--force" ]; then
-  cp -L "$node_src" "$target/node"
-  chmod +x "$target/node"
+if [ ! -x "$target/$node_name" ] || [ "${1:-}" = "--force" ]; then
+  cp -L "$node_src" "$target/$node_name"
+  chmod +x "$target/$node_name"
   license_candidate="$(dirname "$(readlink -f "$node_src" 2>/dev/null || echo "$node_src")")/../LICENSE"
   if [ -f "$license_candidate" ]; then
     cp "$license_candidate" "$target/NODE-LICENSE"
@@ -39,5 +43,5 @@ if [ ! -f "$target/node_modules/lighthouse/cli/index.js" ] || [ "${1:-}" = "--fo
 fi
 
 echo "Lighthouse готов: $target"
-"$target/node" "$target/node_modules/lighthouse/cli/index.js" --version
-du -sh "$target/node" "$target/node_modules"
+"$target/$node_name" "$target/node_modules/lighthouse/cli/index.js" --version
+du -sh "$target/$node_name" "$target/node_modules"

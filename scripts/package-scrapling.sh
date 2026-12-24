@@ -7,8 +7,15 @@ set -euo pipefail
 root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 target="$root/src-tauri/resources/scrapling"
 browsers="$target/browsers"
-venv="${SCRAPLING_PYTHON:-$(command -v python3 || true)}"
-playwright_cache="${PLAYWRIGHT_CACHE:-$HOME/Library/Caches/ms-playwright}"
+venv="${SCRAPLING_PYTHON:-$(command -v python3 || command -v python || true)}"
+playwright_cache="${PLAYWRIGHT_CACHE:-}"
+if [ -z "$playwright_cache" ]; then
+  case "$(uname -s)" in
+    Darwin) playwright_cache="$HOME/Library/Caches/ms-playwright" ;;
+    MINGW*|MSYS*|CYGWIN*) playwright_cache="${LOCALAPPDATA:-$HOME/AppData/Local}/ms-playwright" ;;
+    *) playwright_cache="${XDG_CACHE_HOME:-$HOME/.cache}/ms-playwright" ;;
+  esac
+fi
 
 if [ ! -x "$venv" ]; then
   echo "Не найден Python окружения Scrapling: $venv" >&2
@@ -57,7 +64,15 @@ PY
   --specpath "$work" \
   "$work/scrapling_mcp_entry.py"
 
-chmod +x "$target/scrapling-mcp"
+built="$target/scrapling-mcp"
+if [ ! -f "$built" ] && [ -f "$target/scrapling-mcp.exe" ]; then
+  built="$target/scrapling-mcp.exe"
+fi
+if [ ! -f "$built" ]; then
+  echo "PyInstaller не создал scrapling-mcp в $target" >&2
+  exit 1
+fi
+chmod +x "$built"
 
 if [ ! -d "$playwright_cache" ]; then
   echo "Не найден кэш браузеров Patchright: $playwright_cache" >&2
@@ -75,6 +90,6 @@ if [ -z "$(ls -A "$browsers")" ]; then
   exit 1
 fi
 
-echo "sidecar собран: $target/scrapling-mcp"
+echo "sidecar собран: $built"
 echo "браузеры упакованы: $browsers"
-du -sh "$target/scrapling-mcp" "$browsers"
+du -sh "$built" "$browsers"

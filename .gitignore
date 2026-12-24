@@ -8,6 +8,7 @@ src-tauri/resources/browser/chrome-headless-shell-*/
 src-tauri/resources/scrapling/scrapling-mcp*
 src-tauri/resources/scrapling/browsers/
 src-tauri/resources/lighthouse/node
+src-tauri/resources/lighthouse/node.exe
 src-tauri/resources/lighthouse/node_modules/
 
 # личные файлы и сгенерированные ассеты
