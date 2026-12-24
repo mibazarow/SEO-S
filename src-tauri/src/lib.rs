@@ -51,22 +51,36 @@ fn init_state(app: &tauri::App) -> Result<AppState, AppError> {
     let resource_dir = app.path().resource_dir().ok();
     // Встроенный Chromium: ресурс из поставки или системный Chrome.
     if let Some(root) = resource_dir.as_ref() {
-        let candidates = [
-            root.join("resources/browser/chrome-headless-shell-mac-arm64/chrome-headless-shell"),
-            root.join("browser/chrome-headless-shell-mac-arm64/chrome-headless-shell"),
+        let browser_paths = [
+            "resources/browser/chrome-headless-shell-mac-arm64/chrome-headless-shell",
+            "resources/browser/chrome-headless-shell-mac-x64/chrome-headless-shell",
+            "resources/browser/chrome-headless-shell-win64/chrome-headless-shell.exe",
+            "resources/browser/chrome-headless-shell-linux64/chrome-headless-shell",
         ];
-        for candidate in candidates {
+        for relative in browser_paths {
+            let candidate = root.join(relative);
+            let fallback = root.join(relative.trim_start_matches("resources/"));
             if candidate.is_file() {
                 browser::set_browser_path(candidate);
                 break;
             }
+            if fallback.is_file() {
+                browser::set_browser_path(fallback);
+                break;
+            }
         }
-        for candidate in [
-            root.join("resources/scrapling/scrapling-mcp"),
-            root.join("scrapling/scrapling-mcp"),
+        for relative in [
+            "resources/scrapling/scrapling-mcp",
+            "resources/scrapling/scrapling-mcp.exe",
         ] {
+            let candidate = root.join(relative);
+            let fallback = root.join(relative.trim_start_matches("resources/"));
             if candidate.is_file() {
                 mcp::set_scrapling_path(candidate);
+                break;
+            }
+            if fallback.is_file() {
+                mcp::set_scrapling_path(fallback);
                 break;
             }
         }
