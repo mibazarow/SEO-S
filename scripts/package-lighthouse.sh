@@ -31,7 +31,7 @@ if [ ! -f "$target/node_modules/lighthouse/cli/index.js" ] || [ "${1:-}" = "--fo
     echo "Не найден npm для установки lighthouse." >&2
     exit 1
   fi
-  work="$(mktemp -d -t seo-s-lighthouse)"
+  work="$(mktemp -d "${TMPDIR:-/tmp}/seo-s-lighthouse.XXXXXX")"
   trap 'rm -rf "$work"' EXIT
   (
     cd "$work"

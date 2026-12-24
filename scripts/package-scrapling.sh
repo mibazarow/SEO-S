@@ -36,7 +36,7 @@ if ! "$venv" -c "import PyInstaller" >/dev/null 2>&1; then
   fi
 fi
 
-work="$(mktemp -d -t seo-s-scrapling)"
+work="$(mktemp -d "${TMPDIR:-/tmp}/seo-s-scrapling.XXXXXX")"
 trap 'rm -rf "$work"' EXIT
 cat > "$work/scrapling_mcp_entry.py" <<'PY'
 import sys
