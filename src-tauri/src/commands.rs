@@ -1,4 +1,3 @@
-use std::collections::HashMap;
 use std::fs;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -13,11 +12,9 @@ use crate::error::AppError;
 use crate::llm::{self, LlmProfile, ModelInfo};
 use crate::report;
 use crate::skills;
-use crate::store::{
-    AuditRow, DocumentRow, Finding, MessageRecord, Session, SkillRow, Store,
-};
+use crate::store::{AuditRow, DocumentRow, Finding, MessageRecord, Session, SkillRow, Store};
 use crate::urls::normalize_site_input;
-use crate::workspace::{Secrets, Settings};
+use crate::workspace::Secrets;
 use crate::AppState;
 
 fn workarea(state: &State<'_, AppState>) -> crate::workspace::Workarea {
@@ -117,10 +114,18 @@ pub fn settings_save(state: State<'_, AppState>, input: SettingsInput) -> Result
         settings.sample_per_template = sample.clamp(1, 10);
     }
     if let Some(path) = input.scrapling_path {
-        settings.scrapling_path = if path.trim().is_empty() { None } else { Some(path.trim().to_string()) };
+        settings.scrapling_path = if path.trim().is_empty() {
+            None
+        } else {
+            Some(path.trim().to_string())
+        };
     }
     if let Some(dir) = input.default_pdf_dir {
-        settings.default_pdf_dir = if dir.trim().is_empty() { None } else { Some(dir.trim().to_string()) };
+        settings.default_pdf_dir = if dir.trim().is_empty() {
+            None
+        } else {
+            Some(dir.trim().to_string())
+        };
     }
     workarea.save_settings(&settings)?;
     store(&state).log_action("user", "settings_save", "settings", &settings.model)?;
@@ -158,7 +163,12 @@ pub fn session_create(state: State<'_, AppState>, url: String) -> Result<Session
     let (normalized, domain) = normalize_site_input(&url)?;
     let store = store(&state);
     let session = store.create_session(&domain, &domain, normalized.as_str())?;
-    store.log_action("user", "session_create", &format!("session:{}", session.id), &domain)?;
+    store.log_action(
+        "user",
+        "session_create",
+        &format!("session:{}", session.id),
+        &domain,
+    )?;
     Ok(session)
 }
 
@@ -189,14 +199,18 @@ pub fn session_messages(
     after_id: Option<i64>,
 ) -> Result<Vec<MessageRecord>, AppError> {
     let store = store(&state);
-    match after_id {
-        Some(after) if after > 0 => store.messages_after(session_id, after, 500),
+    let mut messages = match after_id {
+        Some(after) if after > 0 => store.messages_after(session_id, after, 500)?,
         _ => {
             let mut messages = store.recent_messages(session_id, 500)?;
             messages.sort_by_key(|message| message.id);
-            Ok(messages)
+            messages
         }
+    };
+    for message in &mut messages {
+        message.attachments = store.message_documents(message.id)?;
     }
+    Ok(messages)
 }
 
 #[tauri::command]
@@ -205,16 +219,20 @@ pub async fn chat_send(
     app: AppHandle,
     session_id: i64,
     message: String,
+    attachment_ids: Option<Vec<i64>>,
 ) -> Result<ChatReply, AppError> {
     agent::run_chat(
-        workarea(&state),
-        store(&state),
-        state.mcp.clone(),
-        state.audits.clone(),
-        state.tasks.clone(),
-        Some(app),
+        agent::ChatRuntime {
+            workarea: workarea(&state),
+            store: store(&state),
+            mcp: state.mcp.clone(),
+            audits: state.audits.clone(),
+            tasks: state.tasks.clone(),
+            app: Some(app),
+        },
         session_id,
         message,
+        attachment_ids.unwrap_or_default(),
     )
     .await
 }
@@ -313,6 +331,21 @@ pub fn documents_list(
 }
 
 #[tauri::command]
+pub async fn document_upload(
+    state: State<'_, AppState>,
+    session_id: i64,
+    path: String,
+) -> Result<DocumentRow, AppError> {
+    let workarea = workarea(&state);
+    let store = store(&state);
+    tokio::task::spawn_blocking(move || {
+        crate::documents::upload_document(&workarea, &store, session_id, &path)
+    })
+    .await
+    .map_err(|error| AppError::State(format!("загрузка документа прервана: {error}")))?
+}
+
+#[tauri::command]
 pub fn document_save_as(
     state: State<'_, AppState>,
     document_id: i64,
@@ -350,7 +383,12 @@ pub fn document_save_as(
         fs::create_dir_all(parent)?;
     }
     fs::copy(&source, &target_path)?;
-    store.log_action("user", "document_save_as", &format!("document:{}", doc.id), &target_path.to_string_lossy())?;
+    store.log_action(
+        "user",
+        "document_save_as",
+        &format!("document:{}", doc.id),
+        &target_path.to_string_lossy(),
+    )?;
     Ok(json!({
         "saved_to": target_path.to_string_lossy(),
         "document_id": doc.id
@@ -377,7 +415,11 @@ pub fn skills_list(state: State<'_, AppState>) -> Result<Vec<Value>, AppError> {
 }
 
 #[tauri::command]
-pub fn skill_set_enabled(state: State<'_, AppState>, id: i64, enabled: bool) -> Result<(), AppError> {
+pub fn skill_set_enabled(
+    state: State<'_, AppState>,
+    id: i64,
+    enabled: bool,
+) -> Result<(), AppError> {
     store(&state).set_skill_enabled(id, enabled)
 }
 
@@ -413,6 +455,7 @@ pub async fn components_check(state: State<'_, AppState>) -> Result<Value, AppEr
         "browser_path": browser_path.map(|p| p.to_string_lossy().to_string()),
         "scrapling_available": scrapling_path.is_some(),
         "scrapling_path": scrapling_path.map(|p| p.to_string_lossy().to_string()),
+        "scrapling_browsers_path": crate::mcp::scrapling_browsers_path().map(|p| p.to_string_lossy().to_string()),
         "scrapling_ok": scrapling_ok,
         "scrapling_error": scrapling_error,
         "skills_count": store.count_skills()?,
@@ -428,6 +471,3 @@ pub fn default_dirs() -> Value {
         "home": dirs::home_dir().map(|p| p.to_string_lossy().to_string())
     })
 }
-
-#[allow(dead_code)]
-fn _type_anchors(_: HashMap<i64, Arc<AtomicBool>>, _: Settings, _: Secrets) {}

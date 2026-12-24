@@ -89,7 +89,6 @@ impl ProtocolMessage {
 #[derive(Debug, Clone)]
 pub struct ModelReply {
     pub message: ProtocolMessage,
-    pub finish_reason: Option<String>,
 }
 
 pub type DeltaSink = Arc<dyn Fn(&str) + Send + Sync>;
@@ -103,7 +102,10 @@ fn validate_context_window(value: u32) -> Result<u32, AppError> {
     Ok(value)
 }
 
-pub fn pick_context_window(explicit: Option<u32>, from_catalog: Option<u32>) -> Result<u32, AppError> {
+pub fn pick_context_window(
+    explicit: Option<u32>,
+    from_catalog: Option<u32>,
+) -> Result<u32, AppError> {
     match explicit.or(from_catalog) {
         Some(value) => validate_context_window(value),
         None => Ok(DEFAULT_CONTEXT_WINDOW),
@@ -145,7 +147,10 @@ fn short_error(text: &str) -> String {
 fn auth_headers(profile: &LlmProfile, builder: reqwest::RequestBuilder) -> reqwest::RequestBuilder {
     let mut request = builder.header("Content-Type", "application/json");
     if !profile.api_key.trim().is_empty() {
-        request = request.header("Authorization", format!("Bearer {}", profile.api_key.trim()));
+        request = request.header(
+            "Authorization",
+            format!("Bearer {}", profile.api_key.trim()),
+        );
     }
     request
 }
@@ -287,7 +292,10 @@ pub async fn chat(
     }
     let mut body = serde_json::Map::new();
     body.insert("model".into(), Value::String(profile.model.clone()));
-    body.insert("messages".into(), Value::Array(to_openai_messages(messages)));
+    body.insert(
+        "messages".into(),
+        Value::Array(to_openai_messages(messages)),
+    );
     body.insert("stream".into(), Value::Bool(true));
     if let Some(max_tokens) = max_tokens {
         body.insert("max_tokens".into(), Value::Number(max_tokens.into()));
@@ -338,7 +346,11 @@ pub async fn chat(
             };
             return Err(AppError::Llm(format!(
                 "модель вернула HTTP {code}{}: {}",
-                if hint.is_empty() { String::new() } else { format!(" ({hint})") },
+                if hint.is_empty() {
+                    String::new()
+                } else {
+                    format!(" ({hint})")
+                },
                 short_error(&text)
             )));
         }
@@ -349,7 +361,10 @@ pub async fn chat(
             .map(|value| value.to_lowercase().contains("event-stream"))
             .unwrap_or(false);
         if !stream_response {
-            let text = response.text().await.map_err(|e| AppError::Llm(format!("чтение ответа: {e}")))?;
+            let text = response
+                .text()
+                .await
+                .map_err(|e| AppError::Llm(format!("чтение ответа: {e}")))?;
             return parse_non_stream_reply(&text);
         }
         return read_stream(response, on_delta, cancel).await;
@@ -359,10 +374,12 @@ pub async fn chat(
 fn parse_non_stream_reply(text: &str) -> Result<ModelReply, AppError> {
     let value: Value = serde_json::from_str(text)
         .map_err(|e| AppError::Llm(format!("ответ модели не JSON: {e}")))?;
-    let choice = value
-        .get("choices")
-        .and_then(|c| c.get(0))
-        .ok_or_else(|| AppError::Llm(format!("в ответе модели нет choices: {}", short_error(text))))?;
+    let choice = value.get("choices").and_then(|c| c.get(0)).ok_or_else(|| {
+        AppError::Llm(format!(
+            "в ответе модели нет choices: {}",
+            short_error(text)
+        ))
+    })?;
     let message = choice.get("message").cloned().unwrap_or_else(|| json!({}));
     let content = message
         .get("content")
@@ -396,8 +413,13 @@ fn parse_non_stream_reply(text: &str) -> Result<ModelReply, AppError> {
                 .and_then(|f| f.get("arguments"))
                 .and_then(Value::as_str)
                 .unwrap_or("{}");
-            let arguments = serde_json::from_str(raw_args).unwrap_or_else(|_| json!({ "_raw": raw_args }));
-            tool_calls.push(ToolCall { id, name, arguments });
+            let arguments =
+                serde_json::from_str(raw_args).unwrap_or_else(|_| json!({ "_raw": raw_args }));
+            tool_calls.push(ToolCall {
+                id,
+                name,
+                arguments,
+            });
         }
     }
     Ok(ModelReply {
@@ -408,10 +430,6 @@ fn parse_non_stream_reply(text: &str) -> Result<ModelReply, AppError> {
             tool_call_id: None,
             reasoning,
         },
-        finish_reason: choice
-            .get("finish_reason")
-            .and_then(Value::as_str)
-            .map(str::to_string),
     })
 }
 
@@ -425,7 +443,6 @@ async fn read_stream(
     let mut content = String::new();
     let mut reasoning = String::new();
     let mut calls: BTreeMap<usize, PartialCall> = BTreeMap::new();
-    let mut finish_reason: Option<String> = None;
 
     while let Some(chunk) = stream.next().await {
         if cancel.is_some_and(|flag| flag.load(Ordering::SeqCst)) {
@@ -433,10 +450,7 @@ async fn read_stream(
         }
         let chunk = chunk.map_err(|e| AppError::Llm(format!("поток модели оборван: {e}")))?;
         buffer.push_str(&String::from_utf8_lossy(&chunk));
-        loop {
-            let Some(position) = buffer.find('\n') else {
-                break;
-            };
+        while let Some(position) = buffer.find('\n') {
             let line = buffer[..position].trim().to_string();
             buffer.drain(..=position);
             let Some(payload) = line.strip_prefix("data:") else {
@@ -447,20 +461,20 @@ async fn read_stream(
                 continue;
             }
             if payload == "[DONE]" {
-                return finish_reply(content, reasoning, calls, finish_reason);
+                return finish_reply(content, reasoning, calls);
             }
             let Ok(value) = serde_json::from_str::<Value>(payload) else {
                 continue;
             };
             if let Some(error) = value.get("error") {
-                return Err(AppError::Llm(format!("ошибка провайдера: {}", short_error(&error.to_string()))));
+                return Err(AppError::Llm(format!(
+                    "ошибка провайдера: {}",
+                    short_error(&error.to_string())
+                )));
             }
             let Some(choice) = value.get("choices").and_then(|c| c.get(0)) else {
                 continue;
             };
-            if let Some(reason) = choice.get("finish_reason").and_then(Value::as_str) {
-                finish_reason = Some(reason.to_string());
-            }
             let delta = choice.get("delta").or_else(|| choice.get("message"));
             let Some(delta) = delta else {
                 continue;
@@ -509,14 +523,13 @@ async fn read_stream(
             }
         }
     }
-    finish_reply(content, reasoning, calls, finish_reason)
+    finish_reply(content, reasoning, calls)
 }
 
 fn finish_reply(
     content: String,
     reasoning: String,
     calls: BTreeMap<usize, PartialCall>,
-    finish_reason: Option<String>,
 ) -> Result<ModelReply, AppError> {
     let mut tool_calls = Vec::new();
     for (index, call) in calls {
@@ -546,9 +559,12 @@ fn finish_reply(
             content,
             tool_calls,
             tool_call_id: None,
-            reasoning: if reasoning.is_empty() { None } else { Some(reasoning) },
+            reasoning: if reasoning.is_empty() {
+                None
+            } else {
+                Some(reasoning)
+            },
         },
-        finish_reason,
     })
 }
 
@@ -558,7 +574,10 @@ mod tests {
 
     #[test]
     fn context_window_fallback_and_validation() {
-        assert_eq!(pick_context_window(None, None).unwrap(), DEFAULT_CONTEXT_WINDOW);
+        assert_eq!(
+            pick_context_window(None, None).unwrap(),
+            DEFAULT_CONTEXT_WINDOW
+        );
         assert_eq!(pick_context_window(Some(128_000), None).unwrap(), 128_000);
         assert_eq!(pick_context_window(None, Some(64_000)).unwrap(), 64_000);
         assert!(pick_context_window(Some(0), None).is_err());
@@ -582,14 +601,20 @@ mod tests {
             api_key: "k".into(),
             model: "m".into(),
         };
-        assert_eq!(profile.chat_url(), "https://api.example.com/v1/chat/completions");
+        assert_eq!(
+            profile.chat_url(),
+            "https://api.example.com/v1/chat/completions"
+        );
         assert_eq!(profile.models_url(), "https://api.example.com/v1/models");
         let profile2 = LlmProfile {
             endpoint: "https://api.example.com/v1/chat/completions".into(),
             api_key: String::new(),
             model: "m".into(),
         };
-        assert_eq!(profile2.chat_url(), "https://api.example.com/v1/chat/completions");
+        assert_eq!(
+            profile2.chat_url(),
+            "https://api.example.com/v1/chat/completions"
+        );
     }
 
     #[test]
@@ -611,6 +636,9 @@ mod tests {
         let reply = parse_non_stream_reply(&raw).unwrap();
         assert_eq!(reply.message.tool_calls.len(), 1);
         assert_eq!(reply.message.tool_calls[0].name, "web_fetch");
-        assert_eq!(reply.message.tool_calls[0].arguments["url"], "https://example.com");
+        assert_eq!(
+            reply.message.tool_calls[0].arguments["url"],
+            "https://example.com"
+        );
     }
 }

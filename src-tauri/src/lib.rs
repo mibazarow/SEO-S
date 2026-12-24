@@ -4,6 +4,7 @@ mod audit;
 mod browser;
 mod commands;
 mod context;
+mod documents;
 mod error;
 mod llm;
 mod mcp;
@@ -41,7 +42,9 @@ fn init_state(app: &tauri::App) -> Result<AppState, AppError> {
     let store = Arc::new(Store::open(&workarea.db_path(), &workarea.backups_dir())?);
     let aborted = store.mark_running_audits_aborted().unwrap_or(0);
     if aborted > 0 {
-        workarea.log(&format!("прервано незавершённых аудитов при старте: {aborted}"));
+        workarea.log(&format!(
+            "прервано незавершённых аудитов при старте: {aborted}"
+        ));
     }
 
     let resource_dir = app.path().resource_dir().ok();
@@ -54,6 +57,24 @@ fn init_state(app: &tauri::App) -> Result<AppState, AppError> {
         for candidate in candidates {
             if candidate.is_file() {
                 browser::set_browser_path(candidate);
+                break;
+            }
+        }
+        for candidate in [
+            root.join("resources/scrapling/scrapling-mcp"),
+            root.join("scrapling/scrapling-mcp"),
+        ] {
+            if candidate.is_file() {
+                mcp::set_scrapling_path(candidate);
+                break;
+            }
+        }
+        for candidate in [
+            root.join("resources/scrapling/browsers"),
+            root.join("scrapling/browsers"),
+        ] {
+            if candidate.is_dir() {
+                mcp::set_scrapling_browsers_path(candidate);
                 break;
             }
         }
@@ -92,7 +113,7 @@ pub fn run() {
         .plugin(tauri_plugin_dialog::init())
         .setup(|app| {
             let state = init_state(app).map_err(|error| -> Box<dyn std::error::Error> {
-                Box::new(std::io::Error::new(std::io::ErrorKind::Other, error.to_string()))
+                Box::new(std::io::Error::other(error.to_string()))
             })?;
             app.manage(state);
             Ok(())
@@ -116,6 +137,7 @@ pub fn run() {
             commands::findings_list,
             commands::finding_set_status,
             commands::documents_list,
+            commands::document_upload,
             commands::document_save_as,
             commands::skills_list,
             commands::skill_set_enabled,

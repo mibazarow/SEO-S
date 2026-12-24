@@ -13,7 +13,7 @@ use serde_json::{json, Value};
 use tauri::Emitter;
 
 use crate::analyzer::{
-    analyze_html, build_findings, fetch_robots, is_deterministic_check, check_sitemaps, hash_short,
+    analyze_html, build_findings, check_sitemaps, fetch_robots, hash_short, is_deterministic_check,
     PageFacts,
 };
 use crate::error::AppError;
@@ -98,14 +98,7 @@ fn cancelled(cancel: &AtomicBool) -> Result<(), AppError> {
     }
 }
 
-fn save_page_artifact(
-    workarea: &Workarea,
-    audit_dir: &Path,
-    audit_id: i64,
-    session_id: i64,
-    url: &str,
-    html: &str,
-) -> Option<(String, i64)> {
+fn save_page_artifact(audit_dir: &Path, url: &str, html: &str) -> Option<(String, i64)> {
     let pages = audit_dir.join("pages");
     fs::create_dir_all(&pages).ok()?;
     let file = pages.join(format!("{}.html.gz", hash_short(url)));
@@ -113,11 +106,7 @@ fn save_page_artifact(
     encoder.write_all(html.as_bytes()).ok()?;
     let data = encoder.finish().ok()?;
     fs::write(&file, &data).ok()?;
-    let size = data.len() as i64;
-    let _ = workarea;
-    let _ = audit_id;
-    let _ = session_id;
-    Some((file.to_string_lossy().to_string(), size))
+    Some((file.to_string_lossy().to_string(), data.len() as i64))
 }
 
 fn render_with_scrapling(workarea: &Workarea, mcp: &McpManager, url: &str) -> Option<String> {
@@ -150,18 +139,46 @@ async fn run_audit_inner(
         checked: 0,
         templates: 0,
     };
-    progress.emit("running", "availability", "Проверяем доступность сайта", None, None, None);
+    progress.emit(
+        "running",
+        "availability",
+        "Проверяем доступность сайта",
+        None,
+        None,
+        None,
+    );
     cancelled(&cancel)?;
 
-    progress.emit("running", "robots", "Проверяем robots.txt", None, None, None);
+    progress.emit(
+        "running",
+        "robots",
+        "Проверяем robots.txt",
+        None,
+        None,
+        None,
+    );
     let robots = fetch_robots(&site_root).await;
     cancelled(&cancel)?;
 
-    progress.emit("running", "sitemap", "Проверяем sitemap.xml", None, None, None);
+    progress.emit(
+        "running",
+        "sitemap",
+        "Проверяем sitemap.xml",
+        None,
+        None,
+        None,
+    );
     let sitemap = check_sitemaps(&site_root, &robots).await;
     cancelled(&cancel)?;
 
-    progress.emit("running", "discover", "Обнаруживаем URL сайта", None, None, None);
+    progress.emit(
+        "running",
+        "discover",
+        "Обнаруживаем URL сайта",
+        None,
+        None,
+        None,
+    );
     let mut warnings: Vec<String> = Vec::new();
     let mut candidates: BTreeMap<String, Url> = BTreeMap::new();
     let mut in_sitemap: BTreeSet<String> = BTreeSet::new();
@@ -216,8 +233,12 @@ async fn run_audit_inner(
             "сайт {host} недоступен: не удалось получить ни главную, ни sitemap"
         )));
     }
-    candidates.entry(site_root.to_string()).or_insert_with(|| site_root.clone());
-    sources.entry(site_root.to_string()).or_insert_with(|| "homepage".into());
+    candidates
+        .entry(site_root.to_string())
+        .or_insert_with(|| site_root.clone());
+    sources
+        .entry(site_root.to_string())
+        .or_insert_with(|| "homepage".into());
 
     // Если sitemap бедный, делаем лёгкий BFS по ссылкам с главной.
     if candidates.len() < 60 {
@@ -300,12 +321,21 @@ async fn run_audit_inner(
     let mut sample = sample_urls(&urls, per_template, max_deep);
     // Обязательно добавляем главную и типовые уникальные страницы.
     let mut add_unique = |url: &Url| {
-        if sample.len() < max_deep + 12 && !sample.iter().any(|item| item.as_str() == url.as_str()) {
+        if sample.len() < max_deep + 12 && !sample.iter().any(|item| item.as_str() == url.as_str())
+        {
             sample.push(url.clone());
         }
     };
     add_unique(&site_root);
-    let interesting = ["contact", "contact-us", "contacts", "about", "o-nas", "kontakty", "404"];
+    let interesting = [
+        "contact",
+        "contact-us",
+        "contacts",
+        "about",
+        "o-nas",
+        "kontakty",
+        "404",
+    ];
     for url in &urls {
         let path = url.path().to_lowercase();
         if interesting.iter().any(|needle| path.contains(needle)) {
@@ -394,7 +424,8 @@ async fn run_audit_inner(
         );
         if facts.js_heavy && browser::browser_available() {
             let u = url.to_string();
-            let rendered = tokio::task::spawn_blocking(move || browser::fetch_page(&u, None, true)).await;
+            let rendered =
+                tokio::task::spawn_blocking(move || browser::fetch_page(&u, None, true)).await;
             if let Ok(Ok(page)) = rendered {
                 if let Some(html) = page.html {
                     facts = analyze_html(
@@ -412,14 +443,9 @@ async fn run_audit_inner(
                 }
             }
         }
-        if let Some((artifact_path, size)) = save_page_artifact(
-            workarea,
-            &audit_dir,
-            audit_id,
-            session_id,
-            url.as_str(),
-            &res.text_lossy(),
-        ) {
+        if let Some((artifact_path, size)) =
+            save_page_artifact(&audit_dir, url.as_str(), &res.text_lossy())
+        {
             let _ = store.add_artifact(
                 Some(audit_id),
                 Some(session_id),
@@ -456,14 +482,19 @@ async fn run_audit_inner(
     let mut homepage_metrics = Value::Null;
     if browser::browser_available() {
         let url = site_root.to_string();
-        if let Ok(Ok(metrics)) =
-            tokio::task::spawn_blocking(move || browser::metrics(&url)).await
-        {
+        if let Ok(Ok(metrics)) = tokio::task::spawn_blocking(move || browser::metrics(&url)).await {
             homepage_metrics = metrics.data;
         }
     }
 
-    progress.emit("running", "analyze", "Анализируем собранные факты", None, None, None);
+    progress.emit(
+        "running",
+        "analyze",
+        "Анализируем собранные факты",
+        None,
+        None,
+        None,
+    );
     let mut deterministic = build_findings(&site_root, &robots, &sitemap, &pages);
     for page in &pages {
         if page.status == 0 {
@@ -482,12 +513,9 @@ async fn run_audit_inner(
             });
         }
     }
-    let old_open = store.list_findings(session_id, None, Some("open")).unwrap_or_default();
-    let old_by_fp: BTreeMap<String, crate::store::Finding> = old_open
-        .iter()
-        .cloned()
-        .map(|item| (item.fingerprint.clone(), item))
-        .collect();
+    let old_open = store
+        .list_findings(session_id, None, Some("open"))
+        .unwrap_or_default();
     let mut produced = BTreeSet::new();
     let mut new_count = 0usize;
     for item in &deterministic {
@@ -514,22 +542,34 @@ async fn run_audit_inner(
         if produced.contains(&old.fingerprint) {
             continue;
         }
-        if is_deterministic_check(&old.check_id) {
-            if old.status == "open" {
-                let _ = store.set_finding_run(old.id, audit_id, "fixed");
-                let _ = store.set_finding_status(old.id, "fixed");
-                fixed_count += 1;
-            }
+        if is_deterministic_check(&old.check_id) && old.status == "open" {
+            let _ = store.set_finding_run(old.id, audit_id, "fixed");
+            let _ = store.set_finding_status(old.id, "fixed");
+            fixed_count += 1;
         }
     }
-    let _ = &old_by_fp;
 
     let all_findings = store.list_findings(session_id, Some(audit_id), None)?;
-    let blocker = all_findings.iter().filter(|f| f.priority == "blocker" && f.status != "ignored").count();
-    let important = all_findings.iter().filter(|f| f.priority == "important" && f.status != "ignored").count();
-    let nice = all_findings.iter().filter(|f| f.priority == "nice_to_have" && f.status != "ignored").count();
-    let still_open = all_findings.iter().filter(|f| f.run_status.as_deref() == Some("still_open")).count();
-    let regressed = all_findings.iter().filter(|f| f.run_status.as_deref() == Some("regressed")).count();
+    let blocker = all_findings
+        .iter()
+        .filter(|f| f.priority == "blocker" && f.status != "ignored")
+        .count();
+    let important = all_findings
+        .iter()
+        .filter(|f| f.priority == "important" && f.status != "ignored")
+        .count();
+    let nice = all_findings
+        .iter()
+        .filter(|f| f.priority == "nice_to_have" && f.status != "ignored")
+        .count();
+    let still_open = all_findings
+        .iter()
+        .filter(|f| f.run_status.as_deref() == Some("still_open"))
+        .count();
+    let regressed = all_findings
+        .iter()
+        .filter(|f| f.run_status.as_deref() == Some("regressed"))
+        .count();
     let _ = fixed_count;
     let coverage = json!({
         "domain": host,
@@ -609,8 +649,19 @@ pub async fn run_audit(
                 }
                 summary = map;
             }
-            store.finish_audit(audit_id, "complete", Some(&coverage), Some(&summary), report_error.as_deref())?;
-            store.log_action("agent", "audit_complete", &format!("audit:{audit_id}"), "ok")?;
+            store.finish_audit(
+                audit_id,
+                "complete",
+                Some(&coverage),
+                Some(&summary),
+                report_error.as_deref(),
+            )?;
+            store.log_action(
+                "agent",
+                "audit_complete",
+                &format!("audit:{audit_id}"),
+                "ok",
+            )?;
             if let Some(app) = app.as_ref() {
                 let event = AuditEvent {
                     audit_id,
@@ -647,7 +698,12 @@ pub async fn run_audit(
                 error.to_string()
             };
             let _ = store.finish_audit(audit_id, status, None, None, Some(&message));
-            let _ = store.log_action("agent", "audit_finished", &format!("audit:{audit_id}"), &message);
+            let _ = store.log_action(
+                "agent",
+                "audit_finished",
+                &format!("audit:{audit_id}"),
+                &message,
+            );
             if let Some(app) = app.as_ref() {
                 let event = AuditEvent {
                     audit_id,
@@ -670,11 +726,18 @@ pub async fn run_audit(
 }
 
 /// Сравнение двух прогонов по находкам.
-pub fn compare_audits(store: &Store, session_id: i64, from_audit: i64, to_audit: i64) -> Result<Value, AppError> {
+pub fn compare_audits(
+    store: &Store,
+    session_id: i64,
+    from_audit: i64,
+    to_audit: i64,
+) -> Result<Value, AppError> {
     let old = store.findings_for_run(from_audit)?;
     let new = store.findings_for_run(to_audit)?;
-    let old_map: BTreeMap<&str, &crate::store::Finding> = old.iter().map(|f| (f.fingerprint.as_str(), f)).collect();
-    let new_map: BTreeMap<&str, &crate::store::Finding> = new.iter().map(|f| (f.fingerprint.as_str(), f)).collect();
+    let old_map: BTreeMap<&str, &crate::store::Finding> =
+        old.iter().map(|f| (f.fingerprint.as_str(), f)).collect();
+    let new_map: BTreeMap<&str, &crate::store::Finding> =
+        new.iter().map(|f| (f.fingerprint.as_str(), f)).collect();
     let mut added = Vec::new();
     let mut fixed = Vec::new();
     let mut remained = Vec::new();
@@ -770,8 +833,13 @@ mod tests {
         assert!(summary.document_path.is_some(), "PDF должен сформироваться");
         let path = std::path::PathBuf::from(summary.document_path.unwrap());
         assert!(path.is_file());
-        assert!(std::fs::metadata(&path).unwrap().len() > 5000, "PDF не должен быть пустым");
-        let findings = store.list_findings(session.id, Some(audit.id), None).unwrap();
+        assert!(
+            std::fs::metadata(&path).unwrap().len() > 5000,
+            "PDF не должен быть пустым"
+        );
+        let findings = store
+            .list_findings(session.id, Some(audit.id), None)
+            .unwrap();
         assert!(!findings.is_empty(), "должны быть находки");
         let _ = std::fs::remove_dir_all(dir);
     }
@@ -782,7 +850,9 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let store = Store::open(&dir.join("app.db"), &dir.join("bak")).unwrap();
-        let session = store.create_session("example.com", "example.com", "https://example.com").unwrap();
+        let session = store
+            .create_session("example.com", "example.com", "https://example.com")
+            .unwrap();
         let a1 = store.create_audit(session.id).unwrap();
         let item = NewFinding {
             fingerprint: "fp1".into(),

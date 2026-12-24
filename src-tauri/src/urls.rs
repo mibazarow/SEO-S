@@ -6,9 +6,23 @@ use serde::{Deserialize, Serialize};
 use crate::error::AppError;
 
 const TRACKING_PARAMS: &[&str] = &[
-    "utm_source", "utm_medium", "utm_campaign", "utm_term", "utm_content", "utm_id",
-    "yclid", "gclid", "fbclid", "from", "ref", "referrer", "mc_cid", "mc_eid",
-    "roistat", "ymclid", "openstat",
+    "utm_source",
+    "utm_medium",
+    "utm_campaign",
+    "utm_term",
+    "utm_content",
+    "utm_id",
+    "yclid",
+    "gclid",
+    "fbclid",
+    "from",
+    "ref",
+    "referrer",
+    "mc_cid",
+    "mc_eid",
+    "roistat",
+    "ymclid",
+    "openstat",
 ];
 
 /// Нормализует стартовый URL сайта и возвращает URL + домен без www.
@@ -22,7 +36,8 @@ pub fn normalize_site_input(input: &str) -> Result<(Url, String), AppError> {
     } else {
         format!("https://{raw}")
     };
-    let mut url = Url::parse(&with_scheme).map_err(|e| AppError::Http(format!("некорректная ссылка: {e}")))?;
+    let mut url = Url::parse(&with_scheme)
+        .map_err(|e| AppError::Http(format!("некорректная ссылка: {e}")))?;
     url.set_fragment(None);
     let host = url
         .host_str()
@@ -37,7 +52,13 @@ pub fn normalize_site_input(input: &str) -> Result<(Url, String), AppError> {
 
 pub fn normalize_url(base: &Url, href: &str) -> Option<Url> {
     let href = href.trim();
-    if href.is_empty() || href.starts_with('#') || href.starts_with("mailto:") || href.starts_with("tel:") || href.starts_with("javascript:") || href.starts_with("data:") {
+    if href.is_empty()
+        || href.starts_with('#')
+        || href.starts_with("mailto:")
+        || href.starts_with("tel:")
+        || href.starts_with("javascript:")
+        || href.starts_with("data:")
+    {
         return None;
     }
     let mut url = base.join(href).ok()?;
@@ -53,12 +74,18 @@ pub fn normalize_url(base: &Url, href: &str) -> Option<Url> {
         .collect();
     let has_query = !filtered.is_empty();
     if has_query {
-        url.query_pairs_mut().clear().extend_pairs(filtered.iter().map(|(k, v)| (k.as_str(), v.as_str())));
+        url.query_pairs_mut()
+            .clear()
+            .extend_pairs(filtered.iter().map(|(k, v)| (k.as_str(), v.as_str())));
     } else {
         url.set_query(None);
     }
     let path = url.path().to_string();
-    let cleaned = if path.len() > 1 { path.trim_end_matches('/').to_string() } else { "/".to_string() };
+    let cleaned = if path.len() > 1 {
+        path.trim_end_matches('/').to_string()
+    } else {
+        "/".to_string()
+    };
     url.set_path(&cleaned);
     Some(url)
 }
@@ -69,7 +96,10 @@ pub fn same_site(a: &Url, b: &Url) -> bool {
 }
 
 pub fn site_host(url: &Url) -> String {
-    url.host_str().unwrap_or("").trim_start_matches("www.").to_lowercase()
+    url.host_str()
+        .unwrap_or("")
+        .trim_start_matches("www.")
+        .to_lowercase()
 }
 
 fn is_dynamic_segment(segment: &str) -> bool {
@@ -79,7 +109,11 @@ fn is_dynamic_segment(segment: &str) -> bool {
     if segment.chars().all(|ch| ch.is_ascii_digit()) {
         return true;
     }
-    if segment.len() >= 16 && segment.chars().all(|ch| ch.is_ascii_hexdigit() || ch == '-') {
+    if segment.len() >= 16
+        && segment
+            .chars()
+            .all(|ch| ch.is_ascii_hexdigit() || ch == '-')
+    {
         return true;
     }
     false
@@ -108,20 +142,6 @@ pub fn template_of(url: &Url) -> String {
     format!("{first_norm}/*")
 }
 
-/// Уникальные шаблоны из списка URL, с примерами.
-pub fn templates_with_examples(urls: &[Url]) -> Vec<(String, Vec<String>)> {
-    use std::collections::BTreeMap;
-    let mut map: BTreeMap<String, Vec<String>> = BTreeMap::new();
-    for url in urls {
-        let template = template_of(url);
-        let entry = map.entry(template).or_default();
-        if entry.len() < 3 && !entry.iter().any(|item| item == url.as_str()) {
-            entry.push(url.to_string());
-        }
-    }
-    map.into_iter().collect()
-}
-
 /// Выборка представителей по шаблонам: до `per_template` страниц, но не больше `max_total`.
 pub fn sample_urls(urls: &[Url], per_template: usize, max_total: usize) -> Vec<Url> {
     use std::collections::BTreeMap;
@@ -130,7 +150,10 @@ pub fn sample_urls(urls: &[Url], per_template: usize, max_total: usize) -> Vec<U
     for url in urls {
         let normalized = url.as_str().to_string();
         if seen.insert(normalized) {
-            groups.entry(template_of(url)).or_default().push(url.clone());
+            groups
+                .entry(template_of(url))
+                .or_default()
+                .push(url.clone());
         }
     }
     let mut result = Vec::new();
@@ -194,13 +217,21 @@ mod tests {
     fn templates_group_products_and_blog() {
         assert_eq!(template_of(&u("https://example.com/")), "/");
         assert_eq!(template_of(&u("https://example.com/about")), "/about");
-        assert_eq!(template_of(&u("https://example.com/product/12345")), "/product/:id");
-        assert_eq!(template_of(&u("https://example.com/blog/foo/bar")), "/blog/*");
+        assert_eq!(
+            template_of(&u("https://example.com/product/12345")),
+            "/product/:id"
+        );
+        assert_eq!(
+            template_of(&u("https://example.com/blog/foo/bar")),
+            "/blog/*"
+        );
     }
 
     #[test]
     fn sampling_picks_round_robin_and_respects_max() {
-        let urls: Vec<Url> = (0..6).map(|i| u(&format!("https://example.com/product/{i}"))).collect();
+        let urls: Vec<Url> = (0..6)
+            .map(|i| u(&format!("https://example.com/product/{i}")))
+            .collect();
         let sample = sample_urls(&urls, 3, 5);
         assert_eq!(sample.len(), 3);
         let urls2: Vec<Url> = (0..3)

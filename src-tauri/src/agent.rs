@@ -6,7 +6,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use tauri::{AppHandle, Emitter};
 
-use crate::context::{self, ContextBudget, ContextSection, SectionKind};
+use crate::context;
 use crate::error::AppError;
 use crate::llm::{self, DeltaSink, LlmProfile, ProtocolMessage, ToolCall};
 use crate::mcp::McpManager;
@@ -81,12 +81,18 @@ fn profile_from_workarea(workarea: &Workarea) -> Result<(LlmProfile, u32), AppEr
 fn extract_first_url(text: &str) -> Option<String> {
     let re = regex::Regex::new(r#"https?://[^\s<>"']+"#).ok()?;
     if let Some(found) = re.find(text) {
-        return Some(found.as_str().trim_end_matches(['.', ',', ')', ']', ';']).to_string());
+        return Some(
+            found
+                .as_str()
+                .trim_end_matches(['.', ',', ')', ']', ';'])
+                .to_string(),
+        );
     }
     let token = text
         .split_whitespace()
         .find(|part| part.contains('.') && !part.contains('@') && part.len() > 4)?;
-    let cleaned = token.trim_matches(|ch: char| !ch.is_alphanumeric() && ch != '.' && ch != '-' && ch != '/');
+    let cleaned =
+        token.trim_matches(|ch: char| !ch.is_alphanumeric() && ch != '.' && ch != '-' && ch != '/');
     if cleaned.contains('.') {
         Some(cleaned.to_string())
     } else {
@@ -104,7 +110,10 @@ fn ensure_session_url(store: &Arc<Store>, session_id: i64, message: &str) -> Res
     };
     let (url, domain) = normalize_site_input(&raw)?;
     store.update_session_start_url(session_id, url.as_str())?;
-    if session.title.trim().is_empty() || session.title == "Новая сессия" || session.title == "Новый чат" {
+    if session.title.trim().is_empty()
+        || session.title == "Новая сессия"
+        || session.title == "Новый чат"
+    {
         store.rename_session(session_id, &domain)?;
     }
     Ok(())
@@ -124,17 +133,34 @@ fn build_system_prompt(
         if crate::mcp::scrapling_path(workarea).is_some() { "найден" } else { "не найден" }
     ));
     if let Ok(Some(audit)) = store.latest_audit(session_id) {
-        prompt.push_str(&format!("- Последний аудит: #{} статус {} ({}).\n", audit.id, audit.status, audit.started_at));
+        prompt.push_str(&format!(
+            "- Последний аудит: #{} статус {} ({}).\n",
+            audit.id, audit.status, audit.started_at
+        ));
     } else {
-        prompt.push_str("- Аудита в сессии ещё не было: при запросе пользователя запусти audit_start.\n");
+        prompt.push_str(
+            "- Аудита в сессии ещё не было: при запросе пользователя запусти audit_start.\n",
+        );
     }
     if let Some(domain) = Some(session.domain.as_str()).filter(|d| !d.is_empty()) {
-        prompt.push_str(&format!("- Сайт сессии: {domain} ({})\n", session.start_url));
+        prompt.push_str(&format!(
+            "- Сайт сессии: {domain} ({})\n",
+            session.start_url
+        ));
     }
 
     prompt.push_str("\n## Каталог скиллов\n");
-    prompt.push_str(&skills::catalog_text(store, 9000));
-    prompt.push_str("\nПодключай нужные скиллы через use_skill, справочники — через skill_read.\n");
+    prompt.push_str(&skills::catalog_text(store, usize::MAX));
+    prompt.push_str(
+        "\nПри SEO-аудите используй ВСЕ доступные скиллы, а не выборочно: пройди по каждому скиллу из каталога и программы ниже. Полный текст скилла подключай через use_skill, справочники — через skill_read. Если скилл объективно неприменим к конкретному сайту, сначала рассмотри его и явно зафиксируй причину неприменимости.\n",
+    );
+    if store.latest_audit(session_id)?.is_some() {
+        prompt.push_str("\n## Обязательная программа аудита по всем скиллам\n");
+        prompt.push_str(
+            "Это сжатая программа по всем включённым скиллам. Обязательно пройди каждый скилл и его пункты, применяй проверки и рекомендации при анализе сайта, находок и итогового отчёта. Для деталей и полных чек-листов вызывай use_skill/skill_read.\n",
+        );
+        prompt.push_str(&skills::audit_playbook(store));
+    }
 
     if let Ok(memory) = store.list_memory(session_id) {
         if !memory.is_empty() {
@@ -143,7 +169,11 @@ fn build_system_prompt(
                 prompt.push_str(&format!(
                     "- [{}] {}: {}\n",
                     item.kind,
-                    if item.title.is_empty() { "без названия" } else { &item.title },
+                    if item.title.is_empty() {
+                        "без названия"
+                    } else {
+                        &item.title
+                    },
                     item.content.chars().take(400).collect::<String>()
                 ));
             }
@@ -153,10 +183,21 @@ fn build_system_prompt(
     if let Ok(Some(audit)) = store.latest_audit(session_id) {
         if let Some(coverage) = &audit.coverage {
             prompt.push_str("\n## Карта сайта\n");
-            let found = coverage.get("found_urls").and_then(Value::as_u64).unwrap_or(0);
-            let checked = coverage.get("checked_deep").and_then(Value::as_u64).unwrap_or(0);
-            let templates = coverage.get("templates_count").and_then(Value::as_u64).unwrap_or(0);
-            prompt.push_str(&format!("Найдено URL: {found}, проверено глубоко: {checked}, шаблонов: {templates}.\n"));
+            let found = coverage
+                .get("found_urls")
+                .and_then(Value::as_u64)
+                .unwrap_or(0);
+            let checked = coverage
+                .get("checked_deep")
+                .and_then(Value::as_u64)
+                .unwrap_or(0);
+            let templates = coverage
+                .get("templates_count")
+                .and_then(Value::as_u64)
+                .unwrap_or(0);
+            prompt.push_str(&format!(
+                "Найдено URL: {found}, проверено глубоко: {checked}, шаблонов: {templates}.\n"
+            ));
             if let Some(list) = coverage.get("templates").and_then(Value::as_array) {
                 for item in list.iter().take(40) {
                     if let (Some(template), Some(count)) = (
@@ -180,7 +221,10 @@ fn build_system_prompt(
                 ));
             }
             if open.len() > 30 {
-                prompt.push_str(&format!("… и ещё {} находок; полный список — issue_list.\n", open.len() - 30));
+                prompt.push_str(&format!(
+                    "… и ещё {} находок; полный список — issue_list.\n",
+                    open.len() - 30
+                ));
             }
         }
     }
@@ -200,7 +244,10 @@ fn message_tokens(message: &ProtocolMessage) -> u32 {
 }
 
 fn history_tokens(history: &[(Option<i64>, ProtocolMessage)]) -> u32 {
-    history.iter().map(|(_, message)| message_tokens(message)).sum()
+    history
+        .iter()
+        .map(|(_, message)| message_tokens(message))
+        .sum()
 }
 
 fn wrap_untrusted(tool_name: &str, content: &str) -> String {
@@ -210,7 +257,58 @@ fn wrap_untrusted(tool_name: &str, content: &str) -> String {
     )
 }
 
-fn load_history(store: &Store, session_id: i64) -> Result<Vec<(Option<i64>, ProtocolMessage)>, AppError> {
+const ATTACHMENT_PREVIEW_CHARS: usize = 8000;
+
+fn user_message_for_model(store: &Store, message_id: i64, content: &str) -> String {
+    let Ok(documents) = store.message_documents(message_id) else {
+        return content.to_string();
+    };
+    let uploads: Vec<_> = documents
+        .into_iter()
+        .filter(|document| document.kind == "upload")
+        .collect();
+    if uploads.is_empty() {
+        return content.to_string();
+    }
+    let mut out = content.to_string();
+    out.push_str("\n\n[Вложения пользователя]");
+    for (index, document) in uploads.iter().enumerate() {
+        let text = store
+            .get_document_text(document.id)
+            .ok()
+            .flatten()
+            .unwrap_or_default();
+        let total = text.chars().count();
+        let preview: String = text.chars().take(ATTACHMENT_PREVIEW_CHARS).collect();
+        out.push_str(&format!(
+            "\n\n### Вложение {}: {} (формат {}, document_id={})\n{}",
+            index + 1,
+            document.title,
+            document.format,
+            document.id,
+            preview
+        ));
+        if total > ATTACHMENT_PREVIEW_CHARS {
+            out.push_str(&format!(
+                "\n[Показаны первые {ATTACHMENT_PREVIEW_CHARS} из {total} символов; продолжение — через document_read с offset.]"
+            ));
+        }
+    }
+    out.push_str("\n\n[/Вложения пользователя]");
+    out
+}
+
+fn attach_documents(store: &Store, message_id: i64, document_ids: &[i64]) -> Result<(), AppError> {
+    for document_id in document_ids {
+        store.attach_document(message_id, *document_id)?;
+    }
+    Ok(())
+}
+
+fn load_history(
+    store: &Store,
+    session_id: i64,
+) -> Result<Vec<(Option<i64>, ProtocolMessage)>, AppError> {
     let mut records = store.recent_messages(session_id, 200)?;
     if let Some(first_user) = records.iter().position(|record| record.role == "user") {
         records.drain(..first_user);
@@ -220,7 +318,10 @@ fn load_history(store: &Store, session_id: i64) -> Result<Vec<(Option<i64>, Prot
     let mut history = Vec::new();
     for record in records {
         let message = match record.role.as_str() {
-            "user" => Some(ProtocolMessage::new("user", record.content.clone())),
+            "user" => Some(ProtocolMessage::new(
+                "user",
+                user_message_for_model(store, record.id, &record.content),
+            )),
             "assistant" => {
                 let calls: Vec<ToolCall> = record
                     .tool_calls
@@ -337,11 +438,7 @@ async fn compress_history_if_needed(
     }
     let keep_from = history.len() - 8;
     let old: Vec<(Option<i64>, ProtocolMessage)> = history.drain(..keep_from).collect();
-    let last_old_id = old
-        .iter()
-        .filter_map(|(id, _)| *id)
-        .max()
-        .unwrap_or(0);
+    let last_old_id = old.iter().filter_map(|(id, _)| *id).max().unwrap_or(0);
     let transcript = old
         .iter()
         .map(|(_, message)| {
@@ -377,11 +474,17 @@ async fn compress_history_if_needed(
         ProtocolMessage::new("user", request),
     ];
     if let Ok(reply) = llm::chat(profile, &messages, &[], None, None, None).await {
-        if let Ok(parsed) = serde_json::from_str::<StructuredSummary>(clean_json_block(&reply.message.content)) {
+        if let Ok(parsed) =
+            serde_json::from_str::<StructuredSummary>(clean_json_block(&reply.message.content))
+        {
             if summary::validate(&parsed, previous.as_ref(), last_old_id).is_ok() {
                 if let Ok(raw) = serde_json::to_string(&parsed) {
-                    let _ = store.save_summary(session_id, &raw, last_old_id, &crate::analyzer::hash_short(&transcript));
-                    return;
+                    let _ = store.save_summary(
+                        session_id,
+                        &raw,
+                        last_old_id,
+                        &crate::analyzer::hash_short(&transcript),
+                    );
                 }
             }
         }
@@ -413,29 +516,49 @@ fn fit_history(
         start = index;
     }
     let mut kept: Vec<(Option<i64>, ProtocolMessage)> = history.split_off(start);
-    while kept.first().is_some_and(|(_, message)| message.role != "user") {
+    while kept
+        .first()
+        .is_some_and(|(_, message)| message.role != "user")
+    {
         kept.remove(0);
     }
     kept
 }
 
+#[derive(Clone)]
+pub struct ChatRuntime {
+    pub workarea: Workarea,
+    pub store: Arc<Store>,
+    pub mcp: Arc<McpManager>,
+    pub audits: Arc<Mutex<HashMap<i64, Arc<AtomicBool>>>>,
+    pub tasks: Arc<Mutex<HashMap<i64, Arc<AtomicBool>>>>,
+    pub app: Option<AppHandle>,
+}
+
 async fn run_loop(
-    workarea: Workarea,
-    store: Arc<Store>,
-    mcp: Arc<McpManager>,
-    audits: Arc<Mutex<HashMap<i64, Arc<AtomicBool>>>>,
-    tasks: Arc<Mutex<HashMap<i64, Arc<AtomicBool>>>>,
-    app: Option<AppHandle>,
+    runtime: ChatRuntime,
     session_id: i64,
     task_id: i64,
-    _user_message: &str,
     cancel: Arc<AtomicBool>,
 ) -> Result<(String, Option<i64>), AppError> {
+    let ChatRuntime {
+        workarea,
+        store,
+        mcp,
+        audits,
+        tasks: _,
+        app,
+    } = runtime;
     let (profile, context_window) = profile_from_workarea(&workarea)?;
     let settings = workarea.load_settings()?;
     let system = build_system_prompt(&workarea, &store, session_id)?;
-    let system_tokens = context::estimate_tokens(&system)
-        + context::estimate_tokens(&skills::catalog_text(&store, 9000));
+    let has_audit = store.latest_audit(session_id)?.is_some();
+    let playbook_tokens = if has_audit {
+        0
+    } else {
+        context::estimate_tokens(&skills::audit_playbook(&store))
+    };
+    let system_tokens = context::estimate_tokens(&system) + playbook_tokens;
     let mut history = load_history(&store, session_id)?;
     compress_history_if_needed(
         &profile,
@@ -450,7 +573,8 @@ async fn run_loop(
     let budget = history_message_budget(context_window, system_tokens);
     let mut history = fit_history(history, budget);
 
-    let mut open_tools: BTreeSet<String> = CORE_TOOLS.iter().map(|name| (*name).to_string()).collect();
+    let mut open_tools: BTreeSet<String> =
+        CORE_TOOLS.iter().map(|name| (*name).to_string()).collect();
     let tool_ctx = ToolCallContext {
         workarea: workarea.clone(),
         store: store.clone(),
@@ -458,13 +582,13 @@ async fn run_loop(
         audits: audits.clone(),
         app: app.clone(),
         session_id,
-        task_id,
         cancel: cancel.clone(),
     };
 
     let mut total_calls = 0usize;
-    let mut final_reply = String::new();
-    let mut final_message_id: Option<i64> = None;
+    let mut pending_attachments: Vec<i64> = Vec::new();
+    let final_reply: String;
+    let final_message_id: Option<i64>;
 
     for _round in 0..MAX_ROUNDS {
         if cancel.load(Ordering::SeqCst) {
@@ -472,7 +596,8 @@ async fn run_loop(
         }
         prune_history(&mut history);
         // Пересобираем системный промпт с актуальной сводкой/находками, если что-то изменилось.
-        let system_now = build_system_prompt(&workarea, &store, session_id).unwrap_or_else(|_| system.clone());
+        let system_now =
+            build_system_prompt(&workarea, &store, session_id).unwrap_or_else(|_| system.clone());
         let mut messages: Vec<ProtocolMessage> = Vec::with_capacity(history.len() + 1);
         messages.push(ProtocolMessage::new("system", system_now));
         messages.extend(history.iter().map(|(_, message)| message.clone()));
@@ -480,8 +605,6 @@ async fn run_loop(
         let schemas = tools::tool_schemas_for(&open_tools);
         let sink: Option<DeltaSink> = app.as_ref().map(|handle| {
             let handle = handle.clone();
-            let session_id = session_id;
-            let task_id = task_id;
             Arc::new(move |delta: &str| {
                 let _ = handle.emit(
                     "chat-delta",
@@ -518,6 +641,7 @@ async fn run_loop(
                 None,
                 assistant.reasoning.as_deref(),
             )?;
+            attach_documents(&store, saved.id, &pending_attachments)?;
             final_reply = text;
             final_message_id = Some(saved.id);
             return Ok((final_reply, final_message_id));
@@ -551,7 +675,9 @@ async fn run_loop(
             total_calls += 1;
             if total_calls > MAX_TOOL_CALLS {
                 let text = "Достигнут лимит вызовов инструментов за задачу. Сформулирую итог по тому, что уже собрано.".to_string();
-                let saved = store.add_message(session_id, "assistant", &text, None, None, None, None)?;
+                let saved =
+                    store.add_message(session_id, "assistant", &text, None, None, None, None)?;
+                attach_documents(&store, saved.id, &pending_attachments)?;
                 return Ok((text, Some(saved.id)));
             }
             if let Some(handle) = app.as_ref() {
@@ -573,6 +699,7 @@ async fn run_loop(
                     for name in &outcome.open_tools {
                         open_tools.insert(name.clone());
                     }
+                    pending_attachments.extend(outcome.attachments.iter().copied());
                     let question_text = if outcome.stop_turn {
                         Some(
                             outcome
@@ -618,7 +745,9 @@ async fn run_loop(
             ));
             if stop_turn {
                 let text = question_text.unwrap_or_else(|| "Уточните, пожалуйста.".into());
-                let saved = store.add_message(session_id, "assistant", &text, None, None, None, None)?;
+                let saved =
+                    store.add_message(session_id, "assistant", &text, None, None, None, None)?;
+                attach_documents(&store, saved.id, &pending_attachments)?;
                 final_reply = text;
                 final_message_id = Some(saved.id);
                 return Ok((final_reply, final_message_id));
@@ -629,35 +758,51 @@ async fn run_loop(
     // Лимит раундов: финальный ответ без инструментов.
     let text = "Лимит раундов исчерпан. Вот краткий итог по собранным данным; уточните, если нужно продолжить.".to_string();
     let saved = store.add_message(session_id, "assistant", &text, None, None, None, None)?;
+    attach_documents(&store, saved.id, &pending_attachments)?;
     final_reply = text;
     final_message_id = Some(saved.id);
-    let _ = tasks;
     Ok((final_reply, final_message_id))
 }
 
 pub async fn run_chat(
-    workarea: Workarea,
-    store: Arc<Store>,
-    mcp: Arc<McpManager>,
-    audits: Arc<Mutex<HashMap<i64, Arc<AtomicBool>>>>,
-    tasks: Arc<Mutex<HashMap<i64, Arc<AtomicBool>>>>,
-    app: Option<AppHandle>,
+    runtime: ChatRuntime,
     session_id: i64,
     message: String,
+    attachment_ids: Vec<i64>,
 ) -> Result<ChatReply, AppError> {
-    let clean = message.trim();
-    if clean.is_empty() {
+    let trimmed = message.trim();
+    if trimmed.is_empty() && attachment_ids.is_empty() {
         return Err(AppError::State("пустое сообщение".into()));
     }
-    store.get_session(session_id)?;
-    ensure_session_url(&store, session_id, clean)?;
-    store.add_message(session_id, "user", clean, None, None, None, None)?;
-    let task = store.create_task(session_id, "chat", clean)?;
+    runtime.store.get_session(session_id)?;
+    let mut valid_attachments = Vec::new();
+    for document_id in attachment_ids {
+        let document = runtime.store.get_document(document_id)?;
+        if document.session_id != session_id || document.kind != "upload" {
+            return Err(AppError::State(
+                "вложение не относится к этой сессии".into(),
+            ));
+        }
+        if !valid_attachments.contains(&document_id) {
+            valid_attachments.push(document_id);
+        }
+    }
+    let clean = if trimmed.is_empty() {
+        "Я прикрепил документ. Разбери его и уточни, что с ним нужно сделать.".to_string()
+    } else {
+        trimmed.to_string()
+    };
+    ensure_session_url(&runtime.store, session_id, &clean)?;
+    let user_message = runtime
+        .store
+        .add_message(session_id, "user", &clean, None, None, None, None)?;
+    attach_documents(&runtime.store, user_message.id, &valid_attachments)?;
+    let task = runtime.store.create_task(session_id, "chat", &clean)?;
     let token = Arc::new(AtomicBool::new(false));
-    if let Ok(mut guard) = tasks.lock() {
+    if let Ok(mut guard) = runtime.tasks.lock() {
         guard.insert(task.id, token.clone());
     }
-    if let Some(handle) = app.as_ref() {
+    if let Some(handle) = runtime.app.as_ref() {
         let _ = handle.emit(
             "chat-started",
             StartedPayload {
@@ -666,26 +811,24 @@ pub async fn run_chat(
             },
         );
     }
-    let result = run_loop(
-        workarea.clone(),
-        store.clone(),
-        mcp,
-        audits,
-        tasks.clone(),
-        app.clone(),
-        session_id,
-        task.id,
-        clean,
-        token,
-    )
-    .await;
-    if let Ok(mut guard) = tasks.lock() {
+    let loop_runtime = ChatRuntime {
+        workarea: runtime.workarea.clone(),
+        store: runtime.store.clone(),
+        mcp: runtime.mcp.clone(),
+        audits: runtime.audits.clone(),
+        tasks: runtime.tasks.clone(),
+        app: runtime.app.clone(),
+    };
+    let result = run_loop(loop_runtime, session_id, task.id, token).await;
+    if let Ok(mut guard) = runtime.tasks.lock() {
         guard.remove(&task.id);
     }
     match result {
         Ok((reply, message_id)) => {
-            let _ = store.finish_task(task.id, "complete", Some(&reply), None);
-            if let Some(handle) = app.as_ref() {
+            let _ = runtime
+                .store
+                .finish_task(task.id, "complete", Some(&reply), None);
+            if let Some(handle) = runtime.app.as_ref() {
                 let _ = handle.emit(
                     "chat-done",
                     DonePayload {
@@ -709,8 +852,10 @@ pub async fn run_chat(
             } else {
                 error.to_string()
             };
-            let _ = store.finish_task(task.id, "error", None, Some(&message));
-            if let Some(handle) = app.as_ref() {
+            let _ = runtime
+                .store
+                .finish_task(task.id, "error", None, Some(&message));
+            if let Some(handle) = runtime.app.as_ref() {
                 let _ = handle.emit(
                     "chat-done",
                     DonePayload {
@@ -726,24 +871,6 @@ pub async fn run_chat(
     }
 }
 
-// Заглушка для модуля context: используем компилятор, чтобы не терять импорт контекста.
-#[allow(dead_code)]
-fn context_manifest_probe() -> Result<u32, AppError> {
-    let sections = vec![ContextSection::new(
-        SectionKind::Rules,
-        "Правила",
-        "тест",
-        true,
-        100,
-    )];
-    let budget = ContextBudget {
-        model_window: 1000,
-        reserve_output: 100,
-        protocol_margin: 50,
-    };
-    Ok(context::compile(sections, budget)?.estimated_tokens)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -754,7 +881,10 @@ mod tests {
             extract_first_url("Сделай аудит https://example.com/path, пожалуйста").as_deref(),
             Some("https://example.com/path")
         );
-        assert_eq!(extract_first_url("посмотри example.com").as_deref(), Some("example.com"));
+        assert_eq!(
+            extract_first_url("посмотри example.com").as_deref(),
+            Some("example.com")
+        );
         assert!(extract_first_url("просто вопрос без ссылки").is_none());
     }
 
@@ -793,7 +923,9 @@ mod tests {
                             .lines()
                             .find_map(|line| {
                                 let lower = line.to_lowercase();
-                                lower.strip_prefix("content-length:").map(|v| v.trim().parse::<usize>().unwrap_or(0))
+                                lower
+                                    .strip_prefix("content-length:")
+                                    .map(|v| v.trim().parse::<usize>().unwrap_or(0))
                             })
                             .unwrap_or(0);
                         if data.len() >= end + length {
@@ -831,33 +963,48 @@ mod tests {
     #[tokio::test]
     async fn chat_loop_runs_tool_and_returns_final_reply() {
         let (base_url, server) = mock_model_server();
-        let dir = std::env::temp_dir().join(format!("seo-s-agent-{}-{}", std::process::id(), crate::analyzer::hash_short(&base_url)));
+        let dir = std::env::temp_dir().join(format!(
+            "seo-s-agent-{}-{}",
+            std::process::id(),
+            crate::analyzer::hash_short(&base_url)
+        ));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let wa = Workarea::at(dir.clone());
         wa.ensure().unwrap();
-        wa.save_secrets(&crate::workspace::Secrets { endpoint: base_url, api_key: "test".into() }).unwrap();
+        wa.save_secrets(&crate::workspace::Secrets {
+            endpoint: base_url,
+            api_key: "test".into(),
+        })
+        .unwrap();
         let mut settings = wa.load_settings().unwrap();
         settings.model = "mock-model".into();
         settings.context_window = Some(240_000);
         wa.save_settings(&settings).unwrap();
         let store = Arc::new(Store::open(&wa.db_path(), &wa.backups_dir()).unwrap());
-        let session = store.create_session("example.com", "example.com", "https://example.com/").unwrap();
+        let session = store
+            .create_session("example.com", "example.com", "https://example.com/")
+            .unwrap();
         let reply = run_chat(
-            wa.clone(),
-            store.clone(),
-            Arc::new(McpManager::new()),
-            Arc::new(Mutex::new(HashMap::new())),
-            Arc::new(Mutex::new(HashMap::new())),
-            None,
+            ChatRuntime {
+                workarea: wa.clone(),
+                store: store.clone(),
+                mcp: Arc::new(McpManager::new()),
+                audits: Arc::new(Mutex::new(HashMap::new())),
+                tasks: Arc::new(Mutex::new(HashMap::new())),
+                app: None,
+            },
             session.id,
             "Проверь сайт".into(),
+            Vec::new(),
         )
         .await
         .expect("чат должен завершиться");
         assert!(reply.reply.contains("Готово"));
         let messages = store.recent_messages(session.id, 50).unwrap();
-        assert!(messages.iter().any(|m| m.role == "tool" && m.tool_name.as_deref() == Some("todo_write")));
+        assert!(messages
+            .iter()
+            .any(|m| m.role == "tool" && m.tool_name.as_deref() == Some("todo_write")));
         assert_eq!(server.join().unwrap(), 2);
         let _ = &wa;
         let _ = std::fs::remove_dir_all(dir);

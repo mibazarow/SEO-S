@@ -4,7 +4,7 @@
 
 Стек: **Tauri 2 + Rust** (tokio), UI на HTML/CSS/TS + Vite, локальная **SQLite**.
 В комплекте встроенный Chromium (`chrome-headless-shell`), системный промпт и
-171 SEO-скилл из папки [`Skills/`](Skills/README.md).
+172 SEO-скилла из папки [`Skills/`](Skills/README.md).
 
 ## Быстрый старт (разработка)
 
@@ -57,7 +57,7 @@ cd src-tauri && cargo tauri dev
   `new/still_open/fixed/regressed`), переанализ и сравнение прогонов, память.
 - PDF-отчёт (один общий, читаемый, с доказательствами, приоритетами, метками
   «кому» и статусами), дополнительные документы по запросу (PDF/MD/CSV).
-- Скиллы: 171 `SKILL.md` синхронизируется в БД, компактный каталог в промпте,
+- Скиллы: 172 `SKILL.md` синхронизируется в БД, компактный каталог в промпте,
   `skill_search`/`use_skill`/`skill_read`/`skill_save`, добавление своих.
 - Встроенный Scrapling MCP клиент (stdio) и пользовательские MCP (HTTP);
   встроенный Chromium из `resources/browser` или системный Chrome.
@@ -81,12 +81,15 @@ logs/app.log             краткие логи
 
 - `src-tauri/resources/browser/` — `chrome-headless-shell` (в репозитории лежит
   версия для macOS arm64; для других платформ скачайте `./scripts/fetch-browser.sh`).
-- `src-tauri/resources/skills/` — 171 скилл (копия `Skills/`).
+- `src-tauri/resources/skills/` — 172 скилла (копия `Skills/`).
 - `src-tauri/resources/prompts/system.md` — системный промпт агента.
-- `src-tauri/resources/scrapling/` — место для standalone-sidecar `scrapling-mcp`.
-  Сборка: `./scripts/package-scrapling.sh` (нужен локальный Python-окружение
-  Scrapling или `SCRAPLING_PYTHON`); без sidecar приложение продолжает работать
-  через HTTP/Chromium и системный Chrome.
+- `src-tauri/resources/scrapling/` — собранный standalone-sidecar `scrapling-mcp`
+  и браузерное окружение Patchright в `browsers/` (Chromium и headless shell для
+  текущей платформы). Сборка: `./scripts/package-scrapling.sh` (нужно локальное
+  Python-окружение Scrapling или `SCRAPLING_PYTHON`); приложение само передаёт
+  sidecar путь к встроенным браузерам, поэтому Python и браузеры на машине
+  пользователя не нужны. Без sidecar приложение продолжает работать через
+  HTTP/Chromium и системный Chrome.
 
 ## Проверки
 
@@ -99,10 +102,6 @@ cd ui && npm run build
 
 ## Что пока не сделано / риски
 
-- Standalone-сборка Scrapling sidecar скриптом `scripts/package-scrapling.sh`
-  подготовлена, но не запускалась в этой сессии (нужен PyInstaller и упаковка
-  браузерного окружения Scrapling). На этой машине приложение использует
-  локальную dev-установку Scrapling как fallback.
 - Сборка и проверка под Windows/Linux не выполнялись (код кроссплатформенный,
   но ресурсы браузера/Scrapling под эти платформы нужно докачать).
 - Часть инструментов браузера (консоль/сеть/CDP-действия) в первой версии

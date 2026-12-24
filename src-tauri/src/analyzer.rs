@@ -13,8 +13,18 @@ use crate::store::NewFinding;
 use crate::urls::{normalize_url, same_site, site_host, template_of};
 
 pub const AI_CRAWLERS: &[&str] = &[
-    "GPTBot", "OAI-SearchBot", "ChatGPT-User", "ClaudeBot", "Claude-Web", "anthropic-ai",
-    "PerplexityBot", "Google-Extended", "CCBot", "Bytespider", "YandexGPT", "YandexAdditionalBot",
+    "GPTBot",
+    "OAI-SearchBot",
+    "ChatGPT-User",
+    "ClaudeBot",
+    "Claude-Web",
+    "anthropic-ai",
+    "PerplexityBot",
+    "Google-Extended",
+    "CCBot",
+    "Bytespider",
+    "YandexGPT",
+    "YandexAdditionalBot",
 ];
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
@@ -61,10 +71,22 @@ pub fn hash_short(text: &str) -> String {
     let mut hasher = Sha256::new();
     hasher.update(text.as_bytes());
     let digest = hasher.finalize();
-    digest.iter().take(6).map(|byte| format!("{byte:02x}")).collect()
+    digest
+        .iter()
+        .take(6)
+        .map(|byte| format!("{byte:02x}"))
+        .collect()
 }
 
-pub fn analyze_html(base: &Url, request_url: &str, final_url: &str, status: u16, html: &str, elapsed_ms: u64, rendered: bool) -> PageFacts {
+pub fn analyze_html(
+    base: &Url,
+    request_url: &str,
+    final_url: &str,
+    status: u16,
+    html: &str,
+    elapsed_ms: u64,
+    rendered: bool,
+) -> PageFacts {
     let document = Html::parse_document(html);
     let request_target = Url::parse(request_url).unwrap_or_else(|_| base.clone());
     let doc_base = Url::parse(final_url).unwrap_or_else(|_| request_target.clone());
@@ -83,7 +105,7 @@ pub fn analyze_html(base: &Url, request_url: &str, final_url: &str, status: u16,
     let meta_description = select("meta[name='description']")
         .and_then(|selector| document.select(&selector).next())
         .and_then(|element| element.value().attr("content"))
-        .map(|value| collapse_ws(value));
+        .map(collapse_ws);
     let meta_robots = select("meta[name='robots'], meta[name='googlebot']")
         .and_then(|selector| document.select(&selector).next())
         .and_then(|element| element.value().attr("content"))
@@ -195,7 +217,10 @@ pub fn analyze_html(base: &Url, request_url: &str, final_url: &str, status: u16,
     let mut hreflang = Vec::new();
     if let Some(selector) = select("link[rel='alternate'][hreflang]") {
         for element in document.select(&selector) {
-            if let (Some(lang), Some(href)) = (element.value().attr("hreflang"), element.value().attr("href")) {
+            if let (Some(lang), Some(href)) = (
+                element.value().attr("hreflang"),
+                element.value().attr("href"),
+            ) {
                 hreflang.push((lang.to_string(), href.to_string()));
                 if hreflang.len() >= 50 {
                     break;
@@ -206,7 +231,10 @@ pub fn analyze_html(base: &Url, request_url: &str, final_url: &str, status: u16,
     if let Some(selector) = select("script[src]") {
         for element in document.select(&selector) {
             let src = element.value().attr("src").unwrap_or("").to_lowercase();
-            if src.contains("mc.yandex.ru") || src.contains("googletagmanager.com") || src.contains("google-analytics.com") {
+            if src.contains("mc.yandex.ru")
+                || src.contains("googletagmanager.com")
+                || src.contains("google-analytics.com")
+            {
                 has_analytics = true;
             }
         }
@@ -306,7 +334,10 @@ pub struct RobotsReport {
 }
 
 pub fn parse_robots(base: &Url, status: u16, body: &str) -> RobotsReport {
-    let robots_url = base.join("/robots.txt").map(|u| u.to_string()).unwrap_or_default();
+    let robots_url = base
+        .join("/robots.txt")
+        .map(|u| u.to_string())
+        .unwrap_or_default();
     let mut report = RobotsReport {
         base_url: base.to_string(),
         status,
@@ -317,7 +348,9 @@ pub fn parse_robots(base: &Url, status: u16, body: &str) -> RobotsReport {
     if status == 404 {
         report.issues.push("robots.txt не найден (404)".into());
     } else if status >= 400 {
-        report.issues.push(format!("robots.txt вернул HTTP {status}"));
+        report
+            .issues
+            .push(format!("robots.txt вернул HTTP {status}"));
     }
     let mut current_agents: Vec<String> = Vec::new();
     let mut last_was_agent = false;
@@ -344,7 +377,10 @@ pub fn parse_robots(base: &Url, status: u16, body: &str) -> RobotsReport {
                 last_was_agent = false;
                 if value == "/" && key == "disallow" {
                     if current_agents.iter().any(|agent| agent == "*") {
-                        report.issues.push("robots.txt запрещает обход всего сайта для всех (* → Disallow: /)".into());
+                        report.issues.push(
+                            "robots.txt запрещает обход всего сайта для всех (* → Disallow: /)"
+                                .into(),
+                        );
                     }
                     for agent in &current_agents {
                         if AI_CRAWLERS.iter().any(|ai| ai.eq_ignore_ascii_case(agent)) {
@@ -352,7 +388,10 @@ pub fn parse_robots(base: &Url, status: u16, body: &str) -> RobotsReport {
                         }
                     }
                 }
-                if current_agents.iter().any(|agent| agent == "*") && key == "disallow" && !value.is_empty() {
+                if current_agents.iter().any(|agent| agent == "*")
+                    && key == "disallow"
+                    && !value.is_empty()
+                {
                     report.groups.push(format!("Disallow: {value}"));
                 }
             }
@@ -423,9 +462,7 @@ async fn collect_sitemap(
         }
     };
     if status != 200 {
-        report
-            .issues
-            .push(format!("{url} вернул HTTP {status}"));
+        report.issues.push(format!("{url} вернул HTTP {status}"));
         return;
     }
     let Ok(doc) = roxmltree::Document::parse(&body) else {
@@ -451,7 +488,9 @@ async fn collect_sitemap(
             nested.push(loc);
         }
         if nested.is_empty() {
-            report.issues.push(format!("{url}: sitemap-индекс без ссылок"));
+            report
+                .issues
+                .push(format!("{url}: sitemap-индекс без ссылок"));
         }
         for loc in nested {
             let future = Box::pin(collect_sitemap(&loc, base, report, depth + 1, visited));
@@ -473,28 +512,36 @@ async fn collect_sitemap(
             }
             if let Ok(parsed) = Url::parse(&loc) {
                 if !matches!(parsed.scheme(), "http" | "https") {
-                    report.issues.push(format!("недопустимый URL в sitemap: {loc}"));
+                    report
+                        .issues
+                        .push(format!("недопустимый URL в sitemap: {loc}"));
                     continue;
                 }
                 if !same_site(base, &parsed) {
                     report.issues.push(format!("чужой домен в sitemap: {loc}"));
                 }
             } else {
-                report.issues.push(format!("некорректный URL в sitemap: {loc}"));
+                report
+                    .issues
+                    .push(format!("некорректный URL в sitemap: {loc}"));
                 continue;
             }
             report.urls.push(loc);
         }
         if let Some(count) = doc
             .descendants()
-            .filter(|node| node.is_element() && node.tag_name().name().eq_ignore_ascii_case("lastmod"))
+            .filter(|node| {
+                node.is_element() && node.tag_name().name().eq_ignore_ascii_case("lastmod")
+            })
             .count()
             .checked_sub(0)
         {
             report.lastmod_count += count;
         }
     } else {
-        report.issues.push(format!("{url}: неизвестный корневой тег <{root}>"));
+        report
+            .issues
+            .push(format!("{url}: неизвестный корневой тег <{root}>"));
     }
 }
 
@@ -519,25 +566,33 @@ pub async fn check_sitemaps(base: &Url, robots: &RobotsReport) -> SitemapReport 
         report.issues.push("sitemap не найден или пуст".into());
     }
     if report.urls.len() > 50_000 {
-        report.issues.push("в sitemap больше 50 000 URL — превышен лимит протокола".into());
+        report
+            .issues
+            .push("в sitemap больше 50 000 URL — превышен лимит протокола".into());
     }
     report.status = if report.found { 200 } else { 0 };
     report
 }
 
 pub async fn fetch_robots(base: &Url) -> RobotsReport {
-    let url = base.join("/robots.txt").map(|u| u.to_string()).unwrap_or_default();
+    let url = base
+        .join("/robots.txt")
+        .map(|u| u.to_string())
+        .unwrap_or_default();
     match fetch_url(&url, UaProfile::SelfUa, 15, 1024 * 1024).await {
         Ok(result) => parse_robots(base, result.status, &result.text_lossy()),
         Err(error) => {
             let mut report = parse_robots(base, 0, "");
             report.exists = false;
-            report.issues.push(format!("robots.txt не получен: {error}"));
+            report
+                .issues
+                .push(format!("robots.txt не получен: {error}"));
             report
         }
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn finding(
     fingerprint: String,
     check_id: &str,
@@ -679,7 +734,11 @@ fn push_site_findings(
                 &["programmer"],
             ));
         }
-        if !page.meta_description.as_deref().is_some_and(|v| !v.trim().is_empty()) {
+        if page
+            .meta_description
+            .as_deref()
+            .is_none_or(|v| v.trim().is_empty())
+        {
             findings.push(finding(
                 format!("meta:no_description:{}", page.template),
                 "meta_missing_description",
@@ -754,7 +813,10 @@ fn push_site_findings(
                 "h1_multiple",
                 "content",
                 format!("Несколько H1 в шаблоне {}", page.template),
-                format!("На странице {} найдено H1: {}. Поисковику сложнее понять главную тему.", page.url, page.h1_count),
+                format!(
+                    "На странице {} найдено H1: {}. Поисковику сложнее понять главную тему.",
+                    page.url, page.h1_count
+                ),
                 page.template.clone(),
                 json!({"url": page.url, "h1": page.h1}),
                 "Оставить один H1, остальные заголовки перевести в H2/H3.",
@@ -782,7 +844,10 @@ fn push_site_findings(
                 "image_no_alt",
                 "images",
                 format!("Картинки без alt в шаблоне {}", page.template),
-                format!("На странице {} из {} изображений у {} пустой alt.", page.url, page.images_total, page.images_no_alt),
+                format!(
+                    "На странице {} из {} изображений у {} пустой alt.",
+                    page.url, page.images_total, page.images_no_alt
+                ),
                 page.template.clone(),
                 json!({"url": page.url, "images": page.images_total, "no_alt": page.images_no_alt}),
                 "Заполнить alt по смыслу изображения; декоративным — alt=\"\".",
@@ -846,7 +911,7 @@ fn push_site_findings(
         }
         if page.status < 400 {
             let title_len = page.title.as_deref().unwrap_or("").chars().count();
-            if title_len > 0 && (title_len > 70 || title_len < 15) {
+            if title_len > 0 && !(15..=70).contains(&title_len) {
                 findings.push(finding(
                     format!("meta:title_len:{}", page.template),
                     "title_length",
@@ -999,7 +1064,15 @@ mod tests {
             <img src="a.jpg" alt="Картинка"><img src="b.jpg">
             <a href="/about">О нас</a><a href="https://external.example/">Внешняя</a>
         </body></html>"#;
-        let facts = analyze_html(&base(), "https://example.com/page", "https://example.com/page", 200, html, 120, false);
+        let facts = analyze_html(
+            &base(),
+            "https://example.com/page",
+            "https://example.com/page",
+            200,
+            html,
+            120,
+            false,
+        );
         assert_eq!(facts.title.as_deref(), Some("Пример страницы"));
         assert_eq!(facts.h1_count, 1);
         assert_eq!(facts.h2_count, 1);
@@ -1008,8 +1081,14 @@ mod tests {
         assert!(facts.viewport);
         assert_eq!(facts.lang.as_deref(), Some("ru"));
         assert_eq!(facts.jsonld_types, vec!["Product".to_string()]);
-        assert_eq!(facts.internal_links, vec!["https://example.com/about".to_string()]);
-        assert_eq!(facts.external_links, vec!["https://external.example/".to_string()]);
+        assert_eq!(
+            facts.internal_links,
+            vec!["https://example.com/about".to_string()]
+        );
+        assert_eq!(
+            facts.external_links,
+            vec!["https://external.example/".to_string()]
+        );
     }
 
     #[test]
@@ -1024,20 +1103,43 @@ mod tests {
 
     #[test]
     fn findings_catch_missing_meta_and_duplicates() {
-        let mut robots = parse_robots(&base(), 200, "User-agent: *\nSitemap: https://example.com/sitemap.xml");
+        let mut robots = parse_robots(
+            &base(),
+            200,
+            "User-agent: *\nSitemap: https://example.com/sitemap.xml",
+        );
         robots.exists = true;
         let sitemap = SitemapReport {
             url: "https://example.com/sitemap.xml".into(),
             found: true,
             status: 200,
             valid_xml: true,
-            urls: vec!["https://example.com/a".into(), "https://example.com/b".into()],
+            urls: vec![
+                "https://example.com/a".into(),
+                "https://example.com/b".into(),
+            ],
             lastmod_count: 2,
             ..Default::default()
         };
         let html = r#"<html lang="ru"><head><title>Одинаковый заголовок страницы</title><link rel="canonical" href="/x"><meta name="viewport" content="width=device-width"></head><body><h1>Заголовок</h1><p>Текст</p></body></html>"#;
-        let p1 = analyze_html(&base(), "https://example.com/product/1", "https://example.com/product/1", 200, html, 100, false);
-        let p2 = analyze_html(&base(), "https://example.com/product/2", "https://example.com/product/2", 200, html, 100, false);
+        let p1 = analyze_html(
+            &base(),
+            "https://example.com/product/1",
+            "https://example.com/product/1",
+            200,
+            html,
+            100,
+            false,
+        );
+        let p2 = analyze_html(
+            &base(),
+            "https://example.com/product/2",
+            "https://example.com/product/2",
+            200,
+            html,
+            100,
+            false,
+        );
         let findings = build_findings(&base(), &robots, &sitemap, &[p1, p2]);
         let checks: Vec<&str> = findings.iter().map(|f| f.check_id.as_str()).collect();
         assert!(checks.contains(&"meta_duplicate_title"));

@@ -90,47 +90,37 @@
 
         <nav class="tabs">
           <button class="tab active" data-tab="chat">Чат</button>
-          <button class="tab" data-tab="problems">Проблемы <span id="problems-count" class="tab-count">0</span></button>
-          <button class="tab" data-tab="documents">Документы <span id="documents-count" class="tab-count">0</span></button>
           <button class="tab" data-tab="settings">Настройки</button>
         </nav>
 
         <section id="tab-chat" class="tab-panel active">
-          <div id="messages" class="messages"></div>
-          <div id="stream-bubble" class="message assistant streaming" hidden></div>
+          <div id="chat-empty" class="chat-empty" hidden>
+            <button type="button" id="btn-create-first" class="create-first-btn" aria-label="Создать новую сессию">
+              <span class="create-first-plus">+</span>
+              <span class="create-first-label">Создать новую сессию</span>
+            </button>
+            <p class="hint">Укажите адрес сайта, и агент начнёт SEO-аудит.</p>
+          </div>
+          <div id="messages" class="messages">
+            <div id="messages-inner" class="messages-inner">
+              <div id="stream-bubble" class="message assistant streaming" hidden></div>
+            </div>
+          </div>
           <div id="activity" class="activity" hidden></div>
           <form id="chat-form" class="composer">
+            <div id="chat-attachments" class="composer-attachments" hidden></div>
             <textarea id="chat-input" rows="2" placeholder="Напишите агенту: вопрос по аудиту, «переанализируй», «проверь все товары»…" disabled></textarea>
             <div class="composer-actions">
-              <span id="chat-status" class="hint"></span>
+              <div class="row gap">
+                <button type="button" id="chat-attach" class="btn secondary small" title="Прикрепить документ" disabled>📎 Прикрепить файл</button>
+                <span id="chat-status" class="hint"></span>
+              </div>
               <div class="row gap">
                 <button type="button" id="chat-stop" class="btn danger small" hidden>Стоп</button>
                 <button type="submit" id="chat-send" class="btn primary" disabled>Отправить</button>
               </div>
             </div>
           </form>
-        </section>
-
-        <section id="tab-problems" class="tab-panel">
-          <div class="panel-toolbar">
-            <select id="problems-status">
-              <option value="">Все статусы</option>
-              <option value="open" selected>Открытые</option>
-              <option value="fixed">Исправленные</option>
-              <option value="ignored">Исключённые</option>
-            </select>
-            <button id="problems-refresh" class="btn secondary small">Обновить</button>
-            <button id="problems-pdf" class="btn secondary small">Сформировать PDF</button>
-          </div>
-          <div id="problems-list" class="findings-list"></div>
-        </section>
-
-        <section id="tab-documents" class="tab-panel">
-          <div class="panel-toolbar">
-            <button id="documents-refresh" class="btn secondary small">Обновить</button>
-            <span id="pdf-default-dir" class="hint"></span>
-          </div>
-          <div id="documents-list" class="documents-list"></div>
         </section>
 
         <section id="tab-settings" class="tab-panel">

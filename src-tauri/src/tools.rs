@@ -8,7 +8,7 @@ use reqwest::Url;
 use serde_json::{json, Value};
 use tauri::AppHandle;
 
-use crate::analyzer::{analyze_html, fetch_robots, hash_short, check_sitemaps};
+use crate::analyzer::{analyze_html, check_sitemaps, fetch_robots, hash_short};
 use crate::audit::{compare_audits, run_audit, AuditSummary};
 use crate::browser;
 use crate::error::AppError;
@@ -17,9 +17,7 @@ use crate::net::{fetch_html, fetch_url, UaProfile};
 use crate::report;
 use crate::skills;
 use crate::store::{NewFinding, Store};
-use crate::urls::{
-    count_templates, normalize_site_input, normalize_url, same_site, sample_urls,
-};
+use crate::urls::{count_templates, normalize_site_input, normalize_url, same_site, sample_urls};
 use crate::workspace::Workarea;
 
 #[derive(Debug, Clone)]
@@ -35,6 +33,7 @@ pub struct ToolOutcome {
     pub text: String,
     pub open_tools: Vec<String>,
     pub stop_turn: bool,
+    pub attachments: Vec<i64>,
 }
 
 impl ToolOutcome {
@@ -45,6 +44,7 @@ impl ToolOutcome {
             text: text.chars().take(20_000).collect(),
             open_tools: Vec::new(),
             stop_turn: false,
+            attachments: Vec::new(),
         }
     }
 
@@ -55,6 +55,7 @@ impl ToolOutcome {
             text: text.chars().take(20_000).collect(),
             open_tools: Vec::new(),
             stop_turn: false,
+            attachments: Vec::new(),
         }
     }
 }
@@ -66,7 +67,6 @@ pub struct ToolCallContext {
     pub audits: Arc<Mutex<HashMap<i64, Arc<AtomicBool>>>>,
     pub app: Option<AppHandle>,
     pub session_id: i64,
-    pub task_id: i64,
     pub cancel: Arc<AtomicBool>,
 }
 
@@ -218,7 +218,7 @@ fn tool_specs() -> Vec<ToolSpec> {
                 "recommendation": string_prop("Что конкретно сделать"),
                 "priority": { "type": "string", "enum": ["blocker", "important", "nice_to_have"] },
                 "assignees": { "type": "array", "items": { "type": "string", "enum": ["programmer", "copywriter", "content_manager", "marketer", "owner"] } },
-                "category": { "type": "string", "description": "Категория: meta, content, business, ..." },
+                "category": { "type": "string", "description": "Тип работы для структуры отчёта: technical, seo_programmer, content, design/ux" },
                 "check_id": { "type": "string" },
                 "evidence": { "type": "object" },
                 "confidence": { "type": "string", "enum": ["confirmed", "hypothesis"] }
@@ -276,12 +276,33 @@ fn tool_specs() -> Vec<ToolSpec> {
         },
         ToolSpec {
             name: "document_create",
-            description: "Создать дополнительный документ (PDF, Markdown или CSV) по запросу.",
+            description: "Создать дополнительный документ (PDF, Markdown или CSV) по запросу. Документ автоматически прикрепляется к финальному ответу в чате.",
             schema: schema(json!({
                 "title": string_prop("Название документа"),
                 "content": string_prop("Содержимое"),
                 "format": { "type": "string", "enum": ["pdf", "md", "csv"] }
             }), &["title", "content"]),
+        },
+        ToolSpec {
+            name: "document_list",
+            description: "Список документов сессии (отчёты, дополнительные документы и загруженные пользователем файлы) с их ID и названиями.",
+            schema: schema(json!({}), &[]),
+        },
+        ToolSpec {
+            name: "document_read",
+            description: "Прочитать извлечённый текст документа или вложения по его ID (с постраничным смещением).",
+            schema: schema(json!({
+                "document_id": { "type": "integer" },
+                "offset": { "type": "integer", "minimum": 0 },
+                "limit": { "type": "integer", "minimum": 500, "maximum": 40000 }
+            }), &["document_id"]),
+        },
+        ToolSpec {
+            name: "document_send",
+            description: "Отправить документ в чат или прислать его повторно. Документ появится вложением к финальному ответу.",
+            schema: schema(json!({
+                "document_id": { "type": "integer" }
+            }), &["document_id"]),
         },
         ToolSpec {
             name: "memory_save",
@@ -303,7 +324,7 @@ fn tool_specs() -> Vec<ToolSpec> {
         },
         ToolSpec {
             name: "skill_search",
-            description: "Поиск по каталогу 171 встроенного и пользовательских SEO-скиллов.",
+            description: "Поиск по каталогу встроенных и пользовательских SEO-скиллов.",
             schema: schema(json!({
                 "query": { "type": "string" },
                 "limit": { "type": "integer", "minimum": 1, "maximum": 20 }
@@ -431,6 +452,9 @@ pub const CORE_TOOLS: &[&str] = &[
     "issue_ignore",
     "report_generate",
     "document_create",
+    "document_list",
+    "document_read",
+    "document_send",
     "memory_save",
     "memory_search",
     "skill_search",
@@ -449,10 +473,6 @@ pub const CORE_TOOLS: &[&str] = &[
     "todo_write",
 ];
 
-pub fn all_specs() -> Vec<ToolSpec> {
-    tool_specs()
-}
-
 pub fn find_spec(name: &str) -> Option<ToolSpec> {
     tool_specs().into_iter().find(|spec| spec.name == name)
 }
@@ -461,7 +481,13 @@ pub fn tool_schemas_for(open: &BTreeSet<String>) -> Vec<(String, String, Value)>
     tool_specs()
         .into_iter()
         .filter(|spec| open.contains(spec.name))
-        .map(|spec| (spec.name.to_string(), spec.description.to_string(), spec.schema))
+        .map(|spec| {
+            (
+                spec.name.to_string(),
+                spec.description.to_string(),
+                spec.schema,
+            )
+        })
         .collect()
 }
 
@@ -544,7 +570,11 @@ async fn ensure_audit_running(
     result
 }
 
-async fn execute_inner(ctx: &ToolCallContext, name: &str, args: Value) -> Result<ToolOutcome, AppError> {
+async fn execute_inner(
+    ctx: &ToolCallContext,
+    name: &str,
+    args: Value,
+) -> Result<ToolOutcome, AppError> {
     if ctx.cancel.load(Ordering::SeqCst) {
         return Err(AppError::Cancelled);
     }
@@ -564,8 +594,10 @@ async fn execute_inner(ctx: &ToolCallContext, name: &str, args: Value) -> Result
         }
         "tool_describe" => {
             let name = require_str(&args, "name")?;
-            let spec = find_spec(&name).ok_or_else(|| AppError::Tool(format!("инструмент {name} не найден")))?;
-            let data = json!({"name": spec.name, "description": spec.description, "schema": spec.schema});
+            let spec = find_spec(&name)
+                .ok_or_else(|| AppError::Tool(format!("инструмент {name} не найден")))?;
+            let data =
+                json!({"name": spec.name, "description": spec.description, "schema": spec.schema});
             let mut outcome = ToolOutcome::ok(data);
             outcome.open_tools = vec![spec.name.to_string()];
             Ok(outcome)
@@ -573,7 +605,9 @@ async fn execute_inner(ctx: &ToolCallContext, name: &str, args: Value) -> Result
         "web_fetch" => {
             let url = require_str(&args, "url")?;
             let profile = str_arg(&args, "profile").unwrap_or("auto");
-            let max_chars = int_arg(&args, "max_chars").unwrap_or(8000).clamp(500, 40_000) as usize;
+            let max_chars = int_arg(&args, "max_chars")
+                .unwrap_or(8000)
+                .clamp(500, 40_000) as usize;
             let result = match profile {
                 "self" => fetch_url(&url, UaProfile::SelfUa, 25, 5 * 1024 * 1024).await?,
                 "browser" => fetch_url(&url, UaProfile::Browser, 25, 5 * 1024 * 1024).await?,
@@ -595,7 +629,13 @@ async fn execute_inner(ctx: &ToolCallContext, name: &str, args: Value) -> Result
             let urls: Vec<String> = args
                 .get("urls")
                 .and_then(Value::as_array)
-                .map(|items| items.iter().filter_map(Value::as_str).map(str::to_string).collect())
+                .map(|items| {
+                    items
+                        .iter()
+                        .filter_map(Value::as_str)
+                        .map(str::to_string)
+                        .collect()
+                })
                 .unwrap_or_default();
             if urls.is_empty() {
                 return Err(AppError::Tool("список urls пуст".into()));
@@ -622,10 +662,26 @@ async fn execute_inner(ctx: &ToolCallContext, name: &str, args: Value) -> Result
             let mut facts = if render && browser::browser_available() {
                 let u = url.clone();
                 let page = blocking(move || browser::fetch_page(&u, None, true)).await?;
-                analyze_html(&base, &url, &page.url, page.status.max(200), page.html.as_deref().unwrap_or(""), 0, true)
+                analyze_html(
+                    &base,
+                    &url,
+                    &page.url,
+                    page.status.max(200),
+                    page.html.as_deref().unwrap_or(""),
+                    0,
+                    true,
+                )
             } else {
                 let (result, _) = fetch_html(&url, 25, 5 * 1024 * 1024).await?;
-                analyze_html(&base, &url, &result.final_url, result.status, &result.text_lossy(), result.elapsed_ms, false)
+                analyze_html(
+                    &base,
+                    &url,
+                    &result.final_url,
+                    result.status,
+                    &result.text_lossy(),
+                    result.elapsed_ms,
+                    false,
+                )
             };
             facts.internal_links.truncate(40);
             facts.external_links.truncate(20);
@@ -642,7 +698,18 @@ async fn execute_inner(ctx: &ToolCallContext, name: &str, args: Value) -> Result
                     let mut headers = Vec::new();
                     for (key, value) in &result.headers {
                         let lower = key.to_lowercase();
-                        if matches!(lower.as_str(), "server" | "content-type" | "cache-control" | "content-encoding" | "strict-transport-security" | "x-robots-tag" | "location" | "vary" | "content-security-policy") {
+                        if matches!(
+                            lower.as_str(),
+                            "server"
+                                | "content-type"
+                                | "cache-control"
+                                | "content-encoding"
+                                | "strict-transport-security"
+                                | "x-robots-tag"
+                                | "location"
+                                | "vary"
+                                | "content-security-policy"
+                        ) {
                             headers.push(json!({"name": key, "value": value}));
                         }
                     }
@@ -656,7 +723,9 @@ async fn execute_inner(ctx: &ToolCallContext, name: &str, args: Value) -> Result
                         "headers": headers
                     })))
                 }
-                Err(error) => Ok(ToolOutcome::ok(json!({"url": url, "host": host, "error": error.to_string()}))),
+                Err(error) => Ok(ToolOutcome::ok(
+                    json!({"url": url, "host": host, "error": error.to_string()}),
+                )),
             }
         }
         "robots_check" => {
@@ -673,7 +742,10 @@ async fn execute_inner(ctx: &ToolCallContext, name: &str, args: Value) -> Result
             let mut value = serde_json::to_value(&report)?;
             if let Some(object) = value.as_object_mut() {
                 object.insert("urls_count".into(), json!(report.urls.len()));
-                object.insert("urls_sample".into(), json!(report.urls.iter().take(50).collect::<Vec<_>>()));
+                object.insert(
+                    "urls_sample".into(),
+                    json!(report.urls.iter().take(50).collect::<Vec<_>>()),
+                );
                 object.insert("urls".into(), json!([]));
             }
             Ok(ToolOutcome::ok(value))
@@ -695,7 +767,15 @@ async fn execute_inner(ctx: &ToolCallContext, name: &str, args: Value) -> Result
                 }
             }
             if let Ok((result, _)) = fetch_html(site_root.as_str(), 20, 3 * 1024 * 1024).await {
-                let facts = analyze_html(&site_root, site_root.as_str(), &result.final_url, result.status, &result.text_lossy(), result.elapsed_ms, false);
+                let facts = analyze_html(
+                    &site_root,
+                    site_root.as_str(),
+                    &result.final_url,
+                    result.status,
+                    &result.text_lossy(),
+                    result.elapsed_ms,
+                    false,
+                );
                 for link in facts.internal_links {
                     if let Ok(parsed) = Url::parse(&link) {
                         if same_site(&site_root, &parsed) {
@@ -733,10 +813,21 @@ async fn execute_inner(ctx: &ToolCallContext, name: &str, args: Value) -> Result
                 let Ok((result, _)) = fetch_html(next.as_str(), 20, 2 * 1024 * 1024).await else {
                     continue;
                 };
-                let facts = analyze_html(&site_root, next.as_str(), &result.final_url, result.status, &result.text_lossy(), result.elapsed_ms, false);
+                let facts = analyze_html(
+                    &site_root,
+                    next.as_str(),
+                    &result.final_url,
+                    result.status,
+                    &result.text_lossy(),
+                    result.elapsed_ms,
+                    false,
+                );
                 for link in &facts.internal_links {
                     if let Ok(parsed) = Url::parse(link) {
-                        if same_site(&site_root, &parsed) && !seen.contains(parsed.as_str()) && queue.len() < max_pages * 3 {
+                        if same_site(&site_root, &parsed)
+                            && !seen.contains(parsed.as_str())
+                            && queue.len() < max_pages * 3
+                        {
                             queue.push(parsed);
                         }
                     }
@@ -750,16 +841,47 @@ async fn execute_inner(ctx: &ToolCallContext, name: &str, args: Value) -> Result
                     "h1_count": facts.h1_count
                 }));
             }
-            Ok(ToolOutcome::ok(json!({"pages_checked": pages.len(), "pages": pages})))
+            Ok(ToolOutcome::ok(
+                json!({"pages_checked": pages.len(), "pages": pages}),
+            ))
         }
         "audit_start" | "audit_full_scan" => {
             let url = str_arg(&args, "url").map(str::to_string);
             let summary = ensure_audit_running(ctx, url).await?;
-            Ok(ToolOutcome::ok(serde_json::to_value(&summary)?))
+            let mut data = serde_json::to_value(&summary)?;
+            let mut findings = ctx.store.findings_for_run(summary.audit_id)?;
+            findings.sort_by_key(|finding| match finding.priority.as_str() {
+                "blocker" => 0,
+                "important" => 1,
+                _ => 2,
+            });
+            if let Some(object) = data.as_object_mut() {
+                object.insert(
+                    "top_findings".into(),
+                    json!(findings
+                        .iter()
+                        .take(10)
+                        .map(|finding| json!({
+                            "id": finding.id,
+                            "title": finding.title,
+                            "priority": finding.priority,
+                            "assignees": finding.assignees,
+                            "target": finding.target
+                        }))
+                        .collect::<Vec<_>>()),
+                );
+            }
+            let mut outcome = ToolOutcome::ok(data);
+            if let Some(document_id) = summary.document_id {
+                outcome.attachments.push(document_id);
+            }
+            Ok(outcome)
         }
         "audit_status" => {
             let Some(audit) = ctx.store.latest_audit(ctx.session_id)? else {
-                return Ok(ToolOutcome::ok(json!({"audit": null, "message": "В сессии ещё не было аудита"})));
+                return Ok(ToolOutcome::ok(
+                    json!({"audit": null, "message": "В сессии ещё не было аудита"}),
+                ));
             };
             Ok(ToolOutcome::ok(serde_json::to_value(&audit)?))
         }
@@ -784,8 +906,10 @@ async fn execute_inner(ctx: &ToolCallContext, name: &str, args: Value) -> Result
             Ok(ToolOutcome::ok(serde_json::to_value(&audits)?))
         }
         "audit_compare" => {
-            let from = int_arg(&args, "from_audit").ok_or_else(|| AppError::Tool("нужен from_audit".into()))?;
-            let to = int_arg(&args, "to_audit").ok_or_else(|| AppError::Tool("нужен to_audit".into()))?;
+            let from = int_arg(&args, "from_audit")
+                .ok_or_else(|| AppError::Tool("нужен from_audit".into()))?;
+            let to = int_arg(&args, "to_audit")
+                .ok_or_else(|| AppError::Tool("нужен to_audit".into()))?;
             let diff = compare_audits(&ctx.store, ctx.session_id, from, to)?;
             Ok(ToolOutcome::ok(diff))
         }
@@ -801,17 +925,23 @@ async fn execute_inner(ctx: &ToolCallContext, name: &str, args: Value) -> Result
                 .into_iter()
                 .filter(|page| page.template == template)
                 .take(limit)
-                .map(|page| json!({
-                    "url": page.url,
-                    "status": page.status_code,
-                    "rendered": page.rendered,
-                    "facts": page.facts
-                }))
+                .map(|page| {
+                    json!({
+                        "url": page.url,
+                        "status": page.status_code,
+                        "rendered": page.rendered,
+                        "facts": page.facts
+                    })
+                })
                 .collect();
-            Ok(ToolOutcome::ok(json!({"template": template, "pages": selected})))
+            Ok(ToolOutcome::ok(
+                json!({"template": template, "pages": selected}),
+            ))
         }
         "audit_recheck_issues" => {
-            let open = ctx.store.list_findings(ctx.session_id, None, Some("open"))?;
+            let open = ctx
+                .store
+                .list_findings(ctx.session_id, None, Some("open"))?;
             let items: Vec<Value> = open
                 .iter()
                 .map(|f| json!({"id": f.id, "title": f.title, "target": f.target, "check_id": f.check_id, "priority": f.priority, "category": f.category}))
@@ -836,16 +966,28 @@ async fn execute_inner(ctx: &ToolCallContext, name: &str, args: Value) -> Result
             let description = require_str(&args, "description")?;
             let target = require_str(&args, "target")?;
             let recommendation = require_str(&args, "recommendation")?;
-            let priority = str_arg(&args, "priority").unwrap_or("important").to_string();
+            let priority = str_arg(&args, "priority")
+                .unwrap_or("important")
+                .to_string();
             let assignees: Vec<String> = args
                 .get("assignees")
                 .and_then(Value::as_array)
-                .map(|items| items.iter().filter_map(Value::as_str).map(str::to_string).collect())
+                .map(|items| {
+                    items
+                        .iter()
+                        .filter_map(Value::as_str)
+                        .map(str::to_string)
+                        .collect()
+                })
                 .unwrap_or_else(|| vec!["programmer".into()]);
             let category = str_arg(&args, "category").unwrap_or("content").to_string();
-            let check_id = str_arg(&args, "check_id").unwrap_or("model_finding").to_string();
+            let check_id = str_arg(&args, "check_id")
+                .unwrap_or("model_finding")
+                .to_string();
             let evidence = args.get("evidence").cloned().unwrap_or_else(|| json!({}));
-            let confidence = str_arg(&args, "confidence").unwrap_or("confirmed").to_string();
+            let confidence = str_arg(&args, "confidence")
+                .unwrap_or("confirmed")
+                .to_string();
             let fingerprint = format!("{check_id}:{}", hash_short(&format!("{target}:{title}")));
             let new = NewFinding {
                 fingerprint,
@@ -865,7 +1007,10 @@ async fn execute_inner(ctx: &ToolCallContext, name: &str, args: Value) -> Result
                 .latest_audit(ctx.session_id)?
                 .map(|audit| audit.id)
                 .unwrap_or(0);
-            if let Some(existing) = ctx.store.find_finding_by_fingerprint(ctx.session_id, &new.fingerprint)? {
+            if let Some(existing) = ctx
+                .store
+                .find_finding_by_fingerprint(ctx.session_id, &new.fingerprint)?
+            {
                 ctx.store.update_finding_seen(existing.id, audit_id, &new)?;
                 let updated = ctx.store.get_finding(existing.id)?;
                 return Ok(ToolOutcome::ok(serde_json::to_value(&updated)?));
@@ -875,24 +1020,46 @@ async fn execute_inner(ctx: &ToolCallContext, name: &str, args: Value) -> Result
             Ok(ToolOutcome::ok(serde_json::to_value(&saved)?))
         }
         "issue_update" => {
-            let id = int_arg(&args, "id").ok_or_else(|| AppError::Tool("нужен id находки".into()))?;
+            let id =
+                int_arg(&args, "id").ok_or_else(|| AppError::Tool("нужен id находки".into()))?;
             let finding = ctx.store.get_finding(id)?;
-            let mut new = NewFinding {
+            let new = NewFinding {
                 fingerprint: finding.fingerprint.clone(),
                 check_id: finding.check_id.clone(),
                 category: finding.category.clone(),
-                title: str_arg(&args, "title").unwrap_or(&finding.title).to_string(),
-                description: str_arg(&args, "description").unwrap_or(&finding.description).to_string(),
-                target: str_arg(&args, "target").unwrap_or(&finding.target).to_string(),
-                evidence: args.get("evidence").cloned().unwrap_or(finding.evidence.clone()),
-                recommendation: str_arg(&args, "recommendation").unwrap_or(&finding.recommendation).to_string(),
-                priority: str_arg(&args, "priority").unwrap_or(&finding.priority).to_string(),
+                title: str_arg(&args, "title")
+                    .unwrap_or(&finding.title)
+                    .to_string(),
+                description: str_arg(&args, "description")
+                    .unwrap_or(&finding.description)
+                    .to_string(),
+                target: str_arg(&args, "target")
+                    .unwrap_or(&finding.target)
+                    .to_string(),
+                evidence: args
+                    .get("evidence")
+                    .cloned()
+                    .unwrap_or(finding.evidence.clone()),
+                recommendation: str_arg(&args, "recommendation")
+                    .unwrap_or(&finding.recommendation)
+                    .to_string(),
+                priority: str_arg(&args, "priority")
+                    .unwrap_or(&finding.priority)
+                    .to_string(),
                 assignees: args
                     .get("assignees")
                     .and_then(Value::as_array)
-                    .map(|items| items.iter().filter_map(Value::as_str).map(str::to_string).collect())
+                    .map(|items| {
+                        items
+                            .iter()
+                            .filter_map(Value::as_str)
+                            .map(str::to_string)
+                            .collect()
+                    })
                     .unwrap_or_else(|| finding.assignees.clone()),
-                confidence: str_arg(&args, "confidence").unwrap_or(&finding.confidence).to_string(),
+                confidence: str_arg(&args, "confidence")
+                    .unwrap_or(&finding.confidence)
+                    .to_string(),
             };
             ctx.store
                 .update_finding_seen(id, finding.last_audit_id.unwrap_or(0), &new)?;
@@ -938,18 +1105,26 @@ async fn execute_inner(ctx: &ToolCallContext, name: &str, args: Value) -> Result
             let workarea = ctx.workarea.clone();
             let store = ctx.store.clone();
             let session_id = ctx.session_id;
-            let doc = blocking(move || report::generate_report(&workarea, &store, session_id, audit_id)).await?;
-            Ok(ToolOutcome::ok(serde_json::to_value(&doc)?))
+            let doc =
+                blocking(move || report::generate_report(&workarea, &store, session_id, audit_id))
+                    .await?;
+            let mut outcome = ToolOutcome::ok(serde_json::to_value(&doc)?);
+            outcome.attachments.push(doc.id);
+            Ok(outcome)
         }
         "report_save_as" => {
-            let document_id = int_arg(&args, "document_id").ok_or_else(|| AppError::Tool("нужен document_id".into()))?;
+            let document_id = int_arg(&args, "document_id")
+                .ok_or_else(|| AppError::Tool("нужен document_id".into()))?;
             let doc = ctx.store.get_document(document_id)?;
             let source = std::path::PathBuf::from(&doc.path);
             let target = match str_arg(&args, "target_dir") {
                 Some(dir) if !dir.trim().is_empty() => {
                     let path = std::path::PathBuf::from(dir);
                     if path.is_dir() || dir.ends_with('/') || dir.ends_with('\\') {
-                        let name = source.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_else(|| "seo-audit.pdf".into());
+                        let name = source
+                            .file_name()
+                            .map(|n| n.to_string_lossy().to_string())
+                            .unwrap_or_else(|| "seo-audit.pdf".into());
                         path.join(name)
                     } else {
                         path
@@ -966,28 +1141,88 @@ async fn execute_inner(ctx: &ToolCallContext, name: &str, args: Value) -> Result
                 fs::create_dir_all(parent)?;
             }
             fs::copy(&source, &target)?;
-            Ok(ToolOutcome::ok(json!({"saved_to": target.to_string_lossy(), "document_id": doc.id})))
+            Ok(ToolOutcome::ok(
+                json!({"saved_to": target.to_string_lossy(), "document_id": doc.id}),
+            ))
         }
         "document_create" => {
             let title = require_str(&args, "title")?;
             let content = require_str(&args, "content")?;
             let format = str_arg(&args, "format").unwrap_or("pdf").to_string();
-            let audit_id = ctx.store.latest_audit(ctx.session_id)?.map(|audit| audit.id);
+            let audit_id = ctx
+                .store
+                .latest_audit(ctx.session_id)?
+                .map(|audit| audit.id);
             let workarea = ctx.workarea.clone();
             let store = ctx.store.clone();
             let session_id = ctx.session_id;
             let doc = blocking(move || {
-                report::generate_extra_document(&workarea, &store, session_id, audit_id, &title, &content, &format)
+                report::generate_extra_document(
+                    &workarea, &store, session_id, audit_id, &title, &content, &format,
+                )
             })
             .await?;
-            Ok(ToolOutcome::ok(serde_json::to_value(&doc)?))
+            let mut outcome = ToolOutcome::ok(serde_json::to_value(&doc)?);
+            outcome.attachments.push(doc.id);
+            Ok(outcome)
+        }
+        "document_list" => {
+            let documents = ctx.store.list_documents(ctx.session_id)?;
+            Ok(ToolOutcome::ok(json!({
+                "count": documents.len(),
+                "documents": documents.iter().map(|doc| json!({
+                    "document_id": doc.id,
+                    "title": doc.title,
+                    "format": doc.format,
+                    "kind": doc.kind,
+                    "created_at": doc.created_at
+                })).collect::<Vec<_>>()
+            })))
+        }
+        "document_read" => {
+            let document_id = int_arg(&args, "document_id")
+                .ok_or_else(|| AppError::Tool("нужен document_id".into()))?;
+            let doc = ctx.store.get_document(document_id)?;
+            if doc.session_id != ctx.session_id {
+                return Err(AppError::Tool("документ не относится к этой сессии".into()));
+            }
+            let text = ctx
+                .store
+                .get_document_text(document_id)?
+                .unwrap_or_default();
+            let offset = int_arg(&args, "offset").unwrap_or(0).max(0) as usize;
+            let limit = int_arg(&args, "limit").unwrap_or(12_000).clamp(500, 40_000) as usize;
+            let total_chars = text.chars().count();
+            let (slice, has_more) = crate::documents::text_slice(&text, offset, limit);
+            Ok(ToolOutcome::ok(json!({
+                "document_id": doc.id,
+                "title": doc.title,
+                "format": doc.format,
+                "total_chars": total_chars,
+                "offset": offset,
+                "has_more": has_more,
+                "text": slice
+            })))
+        }
+        "document_send" => {
+            let document_id = int_arg(&args, "document_id")
+                .ok_or_else(|| AppError::Tool("нужен document_id".into()))?;
+            let doc = ctx.store.get_document(document_id)?;
+            if doc.session_id != ctx.session_id {
+                return Err(AppError::Tool("документ не относится к этой сессии".into()));
+            }
+            let mut outcome = ToolOutcome::ok(serde_json::to_value(&doc)?);
+            outcome.attachments.push(doc.id);
+            Ok(outcome)
         }
         "memory_save" => {
             let kind = str_arg(&args, "kind").unwrap_or("fact");
             let title = str_arg(&args, "title").unwrap_or("");
             let content = require_str(&args, "content")?;
             let source = str_arg(&args, "source").unwrap_or("agent");
-            let row = ctx.store.add_memory(ctx.session_id, kind, title, &content, source)?;
+            let row = ctx
+                .store
+                .add_memory(ctx.session_id, kind, title, &content, source)?;
             Ok(ToolOutcome::ok(serde_json::to_value(&row)?))
         }
         "memory_search" => {
@@ -1002,12 +1237,14 @@ async fn execute_inner(ctx: &ToolCallContext, name: &str, args: Value) -> Result
             let rows = ctx.store.search_skills(&query, limit)?;
             let items: Vec<Value> = rows
                 .iter()
-                .map(|skill| json!({
-                    "name": skill.name,
-                    "description": skill.description.chars().take(300).collect::<String>(),
-                    "tags": skill.tags,
-                    "when_to_use": skill.when_to_use.chars().take(200).collect::<String>()
-                }))
+                .map(|skill| {
+                    json!({
+                        "name": skill.name,
+                        "description": skill.description.chars().take(300).collect::<String>(),
+                        "tags": skill.tags,
+                        "when_to_use": skill.when_to_use.chars().take(200).collect::<String>()
+                    })
+                })
                 .collect();
             Ok(ToolOutcome::ok(json!({"skills": items})))
         }
@@ -1036,29 +1273,40 @@ async fn execute_inner(ctx: &ToolCallContext, name: &str, args: Value) -> Result
                 .get_skill_by_name(&name)?
                 .ok_or_else(|| AppError::Tool(format!("скилл {name} не найден")))?;
             let text = skills::read_skill_file(&skill, &file)?;
-            Ok(ToolOutcome::ok(json!({"name": skill.name, "file": file, "content": text})))
+            Ok(ToolOutcome::ok(
+                json!({"name": skill.name, "file": file, "content": text}),
+            ))
         }
         "skill_save" => {
             let name = require_str(&args, "name")?;
             let content = require_str(&args, "content")?;
             let saved = skills::save_user_skill(&ctx.workarea, &ctx.store, &name, &content)?;
-            Ok(ToolOutcome::ok(json!({"name": saved.name, "source": saved.source})))
+            Ok(ToolOutcome::ok(
+                json!({"name": saved.name, "source": saved.source}),
+            ))
         }
         "browser_open" => {
             let url = require_str(&args, "url")?;
             let selector = str_arg(&args, "selector").map(str::to_string);
             let want_html = args.get("html").and_then(Value::as_bool).unwrap_or(false);
-            let page = blocking(move || browser::fetch_page(&url, selector.as_deref(), want_html)).await?;
+            let page =
+                blocking(move || browser::fetch_page(&url, selector.as_deref(), want_html)).await?;
             Ok(ToolOutcome::ok(serde_json::to_value(&page)?))
         }
         "browser_screenshot" => {
             let url = require_str(&args, "url")?;
-            let full_page = args.get("full_page").and_then(Value::as_bool).unwrap_or(false);
+            let full_page = args
+                .get("full_page")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
             let file = ctx
                 .workarea
                 .session_dir(ctx.session_id)
                 .join("screenshots")
-                .join(format!("shot-{}.png", hash_short(&format!("{url}:{}", crate::store::now_iso()))));
+                .join(format!(
+                    "shot-{}.png",
+                    hash_short(&format!("{url}:{}", crate::store::now_iso()))
+                ));
             let target = file.clone();
             let shot = blocking(move || browser::screenshot(&url, &target, full_page)).await?;
             Ok(ToolOutcome::ok(serde_json::to_value(&shot)?))
@@ -1093,7 +1341,9 @@ async fn execute_inner(ctx: &ToolCallContext, name: &str, args: Value) -> Result
                 let tool = tools
                     .into_iter()
                     .find(|tool| tool.name == tool_name)
-                    .ok_or_else(|| AppError::Tool(format!("инструмент Scrapling {tool_name} не найден")))?;
+                    .ok_or_else(|| {
+                        AppError::Tool(format!("инструмент Scrapling {tool_name} не найден"))
+                    })?;
                 return Ok(ToolOutcome::ok(json!({
                     "server": "scrapling",
                     "name": tool.name,
@@ -1104,11 +1354,17 @@ async fn execute_inner(ctx: &ToolCallContext, name: &str, args: Value) -> Result
             let server_cfg = mcp::find_server(&ctx.workarea, server)
                 .ok_or_else(|| AppError::Tool(format!("MCP-сервер {server} не найден")))?;
             let result = mcp::http_mcp_request(&server_cfg, "tools/list", json!({})).await?;
-            let tools = result.get("tools").and_then(Value::as_array).cloned().unwrap_or_default();
+            let tools = result
+                .get("tools")
+                .and_then(Value::as_array)
+                .cloned()
+                .unwrap_or_default();
             let tool = tools
                 .into_iter()
                 .find(|tool| tool.get("name").and_then(Value::as_str) == Some(tool_name.as_str()))
-                .ok_or_else(|| AppError::Tool(format!("инструмент {tool_name} не найден у {server}")))?;
+                .ok_or_else(|| {
+                    AppError::Tool(format!("инструмент {tool_name} не найден у {server}"))
+                })?;
             Ok(ToolOutcome::ok(tool))
         }
         "mcp_call" => {
@@ -1116,7 +1372,9 @@ async fn execute_inner(ctx: &ToolCallContext, name: &str, args: Value) -> Result
             let server = str_arg(&args, "server").unwrap_or("scrapling");
             let arguments = args.get("arguments").cloned().unwrap_or_else(|| json!({}));
             if server == "scrapling" || server.is_empty() {
-                let result = ctx.mcp.scrapling_call(&ctx.workarea, &tool_name, arguments)?;
+                let result = ctx
+                    .mcp
+                    .scrapling_call(&ctx.workarea, &tool_name, arguments)?;
                 let text = mcp::mcp_result_text(&result);
                 return Ok(ToolOutcome::ok(json!({
                     "server": "scrapling",
@@ -1136,7 +1394,8 @@ async fn execute_inner(ctx: &ToolCallContext, name: &str, args: Value) -> Result
             Ok(ToolOutcome::ok(result))
         }
         "artifact_read" => {
-            let id = int_arg(&args, "id").ok_or_else(|| AppError::Tool("нужен id артефакта".into()))?;
+            let id =
+                int_arg(&args, "id").ok_or_else(|| AppError::Tool("нужен id артефакта".into()))?;
             let artifact = ctx.store.get_artifact(id)?;
             let path = std::path::PathBuf::from(&artifact.path);
             let bytes = fs::read(&path)?;
@@ -1187,11 +1446,17 @@ pub async fn execute_tool(
     name: &str,
     args: Value,
 ) -> Result<ToolOutcome, AppError> {
-    let spec = find_spec(name).ok_or_else(|| AppError::Tool(format!("неизвестный инструмент {name}")))?;
+    let spec =
+        find_spec(name).ok_or_else(|| AppError::Tool(format!("неизвестный инструмент {name}")))?;
     crate::tools::validate_schema(&spec.schema, &args)?;
     // Аудит-лог без секретов; аргументы сокращаем.
     let args_preview: String = args.to_string().chars().take(400).collect();
-    let _ = ctx.store.log_action("agent", name, &format!("session:{}", ctx.session_id), &args_preview);
+    let _ = ctx.store.log_action(
+        "agent",
+        name,
+        &format!("session:{}", ctx.session_id),
+        &args_preview,
+    );
     execute_inner(ctx, name, args).await
 }
 
@@ -1209,7 +1474,9 @@ fn validate_at(schema: &Value, value: &Value, path: &str, depth: usize) -> Resul
     };
     if let Some(constant) = object.get("const") {
         if constant != value {
-            return Err(AppError::Tool(format!("{path}: значение не совпадает с const")));
+            return Err(AppError::Tool(format!(
+                "{path}: значение не совпадает с const"
+            )));
         }
     }
     if let Some(values) = object.get("enum").and_then(Value::as_array) {
@@ -1220,7 +1487,10 @@ fn validate_at(schema: &Value, value: &Value, path: &str, depth: usize) -> Resul
     if let Some(expected) = object.get("type") {
         let matches = match expected {
             Value::String(kind) => matches_type(kind, value),
-            Value::Array(kinds) => kinds.iter().filter_map(Value::as_str).any(|kind| matches_type(kind, value)),
+            Value::Array(kinds) => kinds
+                .iter()
+                .filter_map(Value::as_str)
+                .any(|kind| matches_type(kind, value)),
             _ => true,
         };
         if !matches {
@@ -1258,7 +1528,9 @@ fn validate_at(schema: &Value, value: &Value, path: &str, depth: usize) -> Resul
         if let Some(required) = object.get("required").and_then(Value::as_array) {
             for field in required.iter().filter_map(Value::as_str) {
                 if !map.contains_key(field) {
-                    return Err(AppError::Tool(format!("{path}: нет обязательного поля {field}")));
+                    return Err(AppError::Tool(format!(
+                        "{path}: нет обязательного поля {field}"
+                    )));
                 }
             }
         }
@@ -1304,26 +1576,41 @@ mod tests {
         let spec = find_spec("web_fetch").unwrap();
         assert!(validate_schema(&spec.schema, &json!({"url": "https://example.com"})).is_ok());
         assert!(validate_schema(&spec.schema, &json!({})).is_err());
-        assert!(validate_schema(&spec.schema, &json!({"url": "https://example.com", "nope": 1})).is_err());
+        assert!(validate_schema(
+            &spec.schema,
+            &json!({"url": "https://example.com", "nope": 1})
+        )
+        .is_err());
         assert!(validate_schema(&spec.schema, &json!({"url": 123})).is_err());
     }
 
     #[test]
     fn all_specs_have_unique_names_and_valid_schemas() {
-        let specs = all_specs();
+        let specs = tool_specs();
         let mut names = BTreeSet::new();
         for spec in &specs {
             assert!(names.insert(spec.name), "дубль инструмента {}", spec.name);
-            assert!(spec.schema.get("type").is_some(), "нет типа схемы у {}", spec.name);
+            assert!(
+                spec.schema.get("type").is_some(),
+                "нет типа схемы у {}",
+                spec.name
+            );
         }
         for name in CORE_TOOLS {
-            assert!(find_spec(name).is_some(), "core-инструмент {name} отсутствует в каталоге");
+            assert!(
+                find_spec(name).is_some(),
+                "core-инструмент {name} отсутствует в каталоге"
+            );
         }
     }
 
     #[test]
     fn tool_search_finds_catalog_items() {
-        assert!(search_catalog("sitemap", 5).iter().any(|spec| spec.name == "sitemap_check"));
-        assert!(search_catalog("скилл", 5).iter().any(|spec| spec.name == "skill_search"));
+        assert!(search_catalog("sitemap", 5)
+            .iter()
+            .any(|spec| spec.name == "sitemap_check"));
+        assert!(search_catalog("скилл", 5)
+            .iter()
+            .any(|spec| spec.name == "skill_search"));
     }
 }

@@ -33,3 +33,6 @@ headless_chrome = "1.0"
 flate2 = "1"
 glob = "0.3"
 dirs = "6"
+calamine = "0.40"
+pdf-extract = "0.12"
+zip = { version = "2", default-features = false, features = ["deflate"] }

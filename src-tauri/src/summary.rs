@@ -206,17 +206,6 @@ pub fn validate(
     Ok(())
 }
 
-/// Продвигает границу только до последней полной группы сообщений.
-/// Обрыв transcript не должен помечать непрочитанное как покрытое summary.
-pub fn advance_coverage(previous_up_to: i64, complete_group_last_ids: &[i64]) -> i64 {
-    complete_group_last_ids
-        .iter()
-        .copied()
-        .filter(|id| *id > previous_up_to)
-        .max()
-        .unwrap_or(previous_up_to)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -268,9 +257,6 @@ mod tests {
         let mut broken = summary();
         broken.up_to_message_id = 11;
         assert!(validate(&broken, None, 10).is_err());
-        assert_eq!(advance_coverage(5, &[7, 9]), 9);
-        assert_eq!(advance_coverage(9, &[7, 9]), 9);
-        assert_eq!(advance_coverage(9, &[]), 9);
     }
 
     #[test]

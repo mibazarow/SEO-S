@@ -156,7 +156,10 @@ impl Workarea {
     }
 
     pub fn save_secrets(&self, secrets: &Secrets) -> Result<(), AppError> {
-        write_private(&self.secrets_path(), &serde_json::to_string_pretty(secrets)?)
+        write_private(
+            &self.secrets_path(),
+            &serde_json::to_string_pretty(secrets)?,
+        )
     }
 
     pub fn load_settings(&self) -> Result<Settings, AppError> {
@@ -169,7 +172,10 @@ impl Workarea {
     }
 
     pub fn save_settings(&self, settings: &Settings) -> Result<(), AppError> {
-        fs::write(self.settings_path(), serde_json::to_string_pretty(settings)?)?;
+        fs::write(
+            self.settings_path(),
+            serde_json::to_string_pretty(settings)?,
+        )?;
         Ok(())
     }
 

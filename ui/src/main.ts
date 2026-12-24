@@ -1,6 +1,6 @@
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
-import { save } from "@tauri-apps/plugin-dialog";
+import { open, save } from "@tauri-apps/plugin-dialog";
 import { escapeHtml, renderMarkdown } from "./markdown";
 
 type Session = {
@@ -24,27 +24,8 @@ type MessageRecord = {
   tool_call_id?: string | null;
   tool_name?: string | null;
   reasoning?: string | null;
+  attachments?: DocumentRow[];
   created_at: string;
-};
-
-type Finding = {
-  id: number;
-  session_id: number;
-  fingerprint: string;
-  check_id: string;
-  category: string;
-  title: string;
-  description: string;
-  target: string;
-  evidence: unknown;
-  recommendation: string;
-  priority: string;
-  assignees: string[];
-  confidence: string;
-  status: string;
-  first_audit_id?: number | null;
-  last_audit_id?: number | null;
-  run_status?: string | null;
 };
 
 type DocumentRow = {
@@ -115,30 +96,10 @@ const STATE = {
   currentAuditId: null as number | null,
   currentTaskId: null as number | null,
   chatBusy: false,
+  uploading: false,
   streamText: "",
   activeTab: "chat",
-};
-
-const PRIORITY_LABEL: Record<string, string> = {
-  blocker: "Блокер",
-  important: "Важно",
-  nice_to_have: "Желательно",
-};
-
-const ROLE_LABEL: Record<string, string> = {
-  programmer: "Программист",
-  copywriter: "Копирайтер",
-  content_manager: "Контент-менеджер",
-  marketer: "Маркетолог",
-  owner: "Владелец",
-};
-
-const RUN_STATUS_LABEL: Record<string, string> = {
-  new: "новое",
-  still_open: "осталось",
-  fixed: "исправлено",
-  regressed: "регресс",
-  ignored: "исключено",
+  pendingAttachments: [] as DocumentRow[],
 };
 
 const AUDIT_STATUS_LABEL: Record<string, string> = {
@@ -210,8 +171,6 @@ function switchTab(tab: string): void {
   document.querySelectorAll<HTMLElement>(".tab-panel").forEach((panel) => {
     panel.classList.toggle("active", panel.id === `tab-${tab}`);
   });
-  if (tab === "problems") void loadFindings();
-  if (tab === "documents") void loadDocuments();
   if (tab === "settings") void loadSettingsTab();
 }
 
@@ -227,10 +186,11 @@ async function listenEvents(): Promise<void> {
     if (!STATE.session || event.payload.session_id !== STATE.session.id) return;
     STATE.currentTaskId = event.payload.task_id;
     STATE.streamText += event.payload.delta;
+    const stick = isNearBottom(el("messages"));
     const bubble = el("stream-bubble");
     bubble.hidden = false;
     bubble.innerHTML = renderMarkdown(STATE.streamText);
-    scrollMessages();
+    if (stick) scrollMessages();
   });
   await listen<ToolPayload>("chat-tool", (event) => {
     if (!STATE.session || event.payload.session_id !== STATE.session.id) return;
@@ -256,7 +216,6 @@ async function listenEvents(): Promise<void> {
     }
     void loadMessages();
     void loadSessions();
-    void refreshCounters();
   });
   await listen<AuditEvent>("audit-event", (event) => {
     const payload = event.payload;
@@ -291,7 +250,6 @@ async function listenEvents(): Promise<void> {
         panel.hidden = true;
       }
       void loadSessions();
-      void refreshCounters();
       if (STATE.session && payload.session_id === STATE.session.id) {
         void loadMessages();
       }
@@ -299,9 +257,21 @@ async function listenEvents(): Promise<void> {
   });
 }
 
+function isNearBottom(box: HTMLElement): boolean {
+  return box.scrollHeight - box.scrollTop - box.clientHeight < 120;
+}
+
 function scrollMessages(): void {
   const box = el("messages");
   box.scrollTop = box.scrollHeight;
+}
+
+function clearMessages(): void {
+  const box = el("messages-inner");
+  const stream = el("stream-bubble");
+  for (const child of Array.from(box.children)) {
+    if (child !== stream) child.remove();
+  }
 }
 
 // --- сессии ---
@@ -381,13 +351,18 @@ async function deleteSession(session: Session): Promise<void> {
     await invoke("session_delete", { sessionId: session.id });
     if (STATE.session?.id === session.id) {
       STATE.session = null;
-      el("messages").replaceChildren();
-      el("problems-list").replaceChildren();
-      el("documents-list").replaceChildren();
+      STATE.pendingAttachments = [];
+      clearMessages();
+      el("stream-bubble").hidden = true;
+      el("activity").hidden = true;
+      renderPendingAttachments();
     }
     await loadSessions();
     if (!STATE.session && STATE.sessions.length > 0) {
       await selectSession(STATE.sessions[0]);
+    } else if (!STATE.session) {
+      updateEmptyState();
+      updateChatControls();
     }
   } catch (error) {
     toast(errorText(error), "error");
@@ -399,14 +374,14 @@ async function selectSession(session: Session): Promise<void> {
   STATE.currentAuditId = null;
   STATE.currentTaskId = null;
   STATE.streamText = "";
+  STATE.pendingAttachments = [];
   el("stream-bubble").hidden = true;
   el("activity").hidden = true;
   renderSessions();
+  renderPendingAttachments();
   updateHeader();
+  updateEmptyState();
   await loadMessages();
-  await refreshCounters();
-  if (STATE.activeTab === "problems") await loadFindings();
-  if (STATE.activeTab === "documents") await loadDocuments();
   updateChatControls();
 }
 
@@ -416,20 +391,126 @@ function updateHeader(): void {
   el("model-badge").textContent = STATE.settings?.model ? `Модель: ${STATE.settings.model}` : "";
 }
 
+function updateEmptyState(): void {
+  const hasSession = Boolean(STATE.session);
+  el("chat-empty").hidden = hasSession;
+  el("messages").hidden = !hasSession;
+  el("chat-form").hidden = !hasSession;
+  el("stream-bubble").hidden = !hasSession || !STATE.streamText;
+  el("activity").hidden = !hasSession;
+}
+
+function openNewSessionForm(): void {
+  switchTab("chat");
+  const form = el("new-session-form");
+  form.hidden = false;
+  form.classList.remove("attention");
+  void form.offsetWidth;
+  form.classList.add("attention");
+  const input = el<HTMLInputElement>("new-session-url");
+  input.focus();
+  input.select();
+  window.setTimeout(() => form.classList.remove("attention"), 1800);
+}
+
 function updateChatControls(): void {
-  const enabled = Boolean(STATE.session) && Boolean(STATE.settings?.model) && !STATE.chatBusy;
-  el<HTMLButtonElement>("chat-send").disabled = !enabled;
-  el<HTMLTextAreaElement>("chat-input").disabled = !STATE.session || !STATE.settings?.model;
+  const hasModel = Boolean(STATE.settings?.model);
+  const canUseChat = Boolean(STATE.session) && hasModel;
+  const busy = STATE.chatBusy || STATE.uploading;
+  el<HTMLButtonElement>("chat-send").disabled = !canUseChat || busy;
+  el<HTMLButtonElement>("chat-attach").disabled = !canUseChat || busy;
+  el<HTMLTextAreaElement>("chat-input").disabled = !canUseChat;
+  if (STATE.uploading) {
+    el("chat-status").textContent = "Загружаем документ…";
+  } else if (!STATE.chatBusy) {
+    el("chat-status").textContent = "";
+  }
 }
 
 function setChatBusy(busy: boolean): void {
   STATE.chatBusy = busy;
   el("chat-stop").hidden = !busy;
-  el("chat-status").textContent = busy ? "Агент работает…" : "";
+  if (busy) el("chat-status").textContent = "Агент работает…";
   updateChatControls();
 }
 
-// --- сообщения ---
+// --- сообщения и документы в чате ---
+
+function documentFilename(doc: DocumentRow): string {
+  return doc.path.split(/[\\/]/).pop() || `${doc.title}.${doc.format}` || "document";
+}
+
+async function saveDocument(doc: DocumentRow, chooseTarget: boolean): Promise<void> {
+  try {
+    let target: string | null = null;
+    if (chooseTarget) {
+      try {
+        target = await save({ defaultPath: documentFilename(doc) });
+      } catch {
+        target = null;
+      }
+      if (target === null) return;
+    }
+    const result = await invoke<{ saved_to: string }>("document_save_as", { documentId: doc.id, target });
+    toast(`Сохранено: ${result.saved_to}`);
+  } catch (error) {
+    toast(errorText(error), "error");
+  }
+}
+
+function documentCard(doc: DocumentRow): HTMLElement {
+  const card = document.createElement("div");
+  card.className = "chat-doc";
+  const ext = document.createElement("span");
+  ext.className = "chat-doc-ext";
+  ext.textContent = (doc.format || "file").toUpperCase().slice(0, 5);
+  const info = document.createElement("div");
+  info.className = "chat-doc-info";
+  const title = document.createElement("strong");
+  title.textContent = doc.title;
+  const meta = document.createElement("span");
+  meta.className = "hint";
+  meta.textContent = `${(doc.format || "file").toUpperCase()} · ${formatDate(doc.created_at)}`;
+  info.append(title, meta);
+  const actions = document.createElement("div");
+  actions.className = "chat-doc-actions";
+  const choose = document.createElement("button");
+  choose.type = "button";
+  choose.className = "btn primary small";
+  choose.textContent = "Сохранить как…";
+  choose.addEventListener("click", () => void saveDocument(doc, true));
+  const desktop = document.createElement("button");
+  desktop.type = "button";
+  desktop.className = "btn secondary small";
+  desktop.textContent = "На рабочий стол";
+  desktop.addEventListener("click", () => void saveDocument(doc, false));
+  actions.append(choose, desktop);
+  card.append(ext, info, actions);
+  return card;
+}
+
+function appendAttachments(bubble: HTMLElement, attachments?: DocumentRow[]): void {
+  if (!attachments || attachments.length === 0) return;
+  const box = document.createElement("div");
+  box.className = "message-attachments";
+  for (const doc of attachments) box.append(documentCard(doc));
+  bubble.append(box);
+}
+
+function messageBubble(content: string, role: "user" | "assistant", attachments?: DocumentRow[]): HTMLElement {
+  const bubble = document.createElement("div");
+  bubble.className = `message ${role}`;
+  if (role === "assistant") {
+    bubble.innerHTML = renderMarkdown(content);
+  } else {
+    const text = document.createElement("div");
+    text.className = "message-text";
+    text.textContent = content;
+    bubble.append(text);
+  }
+  appendAttachments(bubble, attachments);
+  return bubble;
+}
 
 async function loadMessages(): Promise<void> {
   if (!STATE.session) return;
@@ -442,217 +523,122 @@ async function loadMessages(): Promise<void> {
     return;
   }
   if (!STATE.session || STATE.session.id !== sessionId) return;
-  const box = el("messages");
-  box.replaceChildren();
+  const box = el("messages-inner");
+  const stream = el("stream-bubble");
+  clearMessages();
+  let shown = 0;
   for (const message of messages) {
     if (message.role === "tool") continue;
-    if (message.role === "assistant" && !message.content.trim()) continue;
-    const bubble = document.createElement("div");
-    bubble.className = `message ${message.role === "user" ? "user" : "assistant"}`;
-    if (message.role === "assistant") {
-      bubble.innerHTML = renderMarkdown(message.content);
-    } else {
-      bubble.textContent = message.content;
-    }
-    box.append(bubble);
+    const attachments = message.attachments || [];
+    if (message.role === "assistant" && !message.content.trim() && attachments.length === 0) continue;
+    box.insertBefore(
+      messageBubble(message.content, message.role === "user" ? "user" : "assistant", attachments),
+      stream,
+    );
+    shown += 1;
   }
-  if (messages.length === 0) {
+  if (shown === 0) {
     const hint = document.createElement("div");
     hint.className = "chat-hint";
-    hint.textContent = "Напишите агенту или создайте новую сессию со ссылкой на сайт.";
-    box.append(hint);
+    hint.textContent = "Напишите агенту вопрос по сайту или прикрепите готовый документ.";
+    box.insertBefore(hint, stream);
   }
   scrollMessages();
 }
 
-async function sendMessage(text: string): Promise<void> {
-  const clean = text.trim();
-  if (!clean || !STATE.session || STATE.chatBusy) return;
-  const box = el("messages");
-  const userBubble = document.createElement("div");
-  userBubble.className = "message user";
-  userBubble.textContent = clean;
-  box.append(userBubble);
+function renderPendingAttachments(): void {
+  const box = el("chat-attachments");
+  box.replaceChildren();
+  box.hidden = STATE.pendingAttachments.length === 0;
+  for (const doc of STATE.pendingAttachments) {
+    const chip = document.createElement("div");
+    chip.className = "attachment-chip";
+    const label = document.createElement("span");
+    label.textContent = `${doc.title} · ${doc.format.toUpperCase()}`;
+    const remove = document.createElement("button");
+    remove.type = "button";
+    remove.className = "attachment-remove";
+    remove.title = "Убрать вложение";
+    remove.textContent = "×";
+    remove.addEventListener("click", () => {
+      STATE.pendingAttachments = STATE.pendingAttachments.filter((item) => item.id !== doc.id);
+      renderPendingAttachments();
+      updateChatControls();
+    });
+    chip.append(label, remove);
+    box.append(chip);
+  }
+}
+
+async function attachFiles(): Promise<void> {
+  if (!STATE.session || STATE.chatBusy || STATE.uploading) return;
+  let selected: string | string[] | null = null;
+  try {
+    const result = await open({ multiple: true, directory: false, title: "Прикрепить документ" });
+    selected = Array.isArray(result) ? result : result ? [result] : null;
+  } catch (error) {
+    toast(errorText(error), "error");
+    return;
+  }
+  if (!selected || selected.length === 0) return;
+  const sessionId = STATE.session.id;
+  STATE.uploading = true;
+  updateChatControls();
+  try {
+    for (const path of selected) {
+      if (!STATE.session || STATE.session.id !== sessionId) break;
+      const doc = await invoke<DocumentRow>("document_upload", { sessionId, path });
+      if (!STATE.pendingAttachments.some((item) => item.id === doc.id)) {
+        STATE.pendingAttachments.push(doc);
+      }
+      renderPendingAttachments();
+    }
+    el<HTMLTextAreaElement>("chat-input").focus();
+  } catch (error) {
+    toast(errorText(error), "error");
+  } finally {
+    STATE.uploading = false;
+    updateChatControls();
+  }
+}
+
+async function sendMessage(text: string, attachments: DocumentRow[] = []): Promise<void> {
+  let clean = text.trim();
+  if (!clean && attachments.length === 0) return;
+  if (!STATE.session || STATE.chatBusy || STATE.uploading) return;
+  const sessionId = STATE.session.id;
+  if (!clean) clean = "Я прикрепил документ. Разбери его и уточни, что с ним нужно сделать.";
+  const box = el("messages-inner");
+  box.insertBefore(messageBubble(clean, "user", attachments), el("stream-bubble"));
   scrollMessages();
   STATE.streamText = "";
   el("stream-bubble").hidden = true;
   el("stream-bubble").innerHTML = "";
   setChatBusy(true);
   try {
-    await invoke("chat_send", { sessionId: STATE.session.id, message: clean });
+    await invoke("chat_send", {
+      sessionId,
+      message: clean,
+      attachmentIds: attachments.map((doc) => doc.id),
+    });
     await loadSessions();
   } catch (error) {
     const message = errorText(error);
     toast(message, "error");
     el("activity").hidden = false;
     el("activity").textContent = `Ошибка: ${message}`;
+    if (STATE.session && STATE.session.id === sessionId && attachments.length > 0) {
+      STATE.pendingAttachments = [
+        ...attachments,
+        ...STATE.pendingAttachments.filter((item) => !attachments.some((doc) => doc.id === item.id)),
+      ];
+      renderPendingAttachments();
+    }
   } finally {
     setChatBusy(false);
     el("stream-bubble").hidden = true;
     STATE.streamText = "";
     await loadMessages();
-    await refreshCounters();
-  }
-}
-
-// --- находки и документы ---
-
-async function refreshCounters(): Promise<void> {
-  if (!STATE.session) {
-    el("problems-count").textContent = "0";
-    el("documents-count").textContent = "0";
-    return;
-  }
-  try {
-    const findings = await invoke<Finding[]>("findings_list", { sessionId: STATE.session.id, status: null });
-    el("problems-count").textContent = String(findings.filter((f) => f.status === "open").length);
-  } catch {
-    /* счётчик — не критично */
-  }
-  try {
-    const documents = await invoke<DocumentRow[]>("documents_list", { sessionId: STATE.session.id });
-    el("documents-count").textContent = String(documents.length);
-  } catch {
-    /* счётчик — не критично */
-  }
-}
-
-async function loadFindings(): Promise<void> {
-  if (!STATE.session) {
-    el("problems-list").replaceChildren();
-    return;
-  }
-  const status = el<HTMLSelectElement>("problems-status").value || null;
-  let findings: Finding[] = [];
-  try {
-    findings = await invoke<Finding[]>("findings_list", { sessionId: STATE.session.id, status });
-  } catch (error) {
-    toast(errorText(error), "error");
-    return;
-  }
-  const list = el("problems-list");
-  list.replaceChildren();
-  if (findings.length === 0) {
-    const empty = document.createElement("p");
-    empty.className = "hint";
-    empty.textContent = "Находок нет. Запустите аудит в чате: «Сделай SEO-аудит сайта».";
-    list.append(empty);
-    return;
-  }
-  for (const finding of findings) {
-    const details = document.createElement("details");
-    details.className = `finding priority-${finding.priority}`;
-    const summary = document.createElement("summary");
-    const roleLabels = finding.assignees.map((role) => ROLE_LABEL[role] || role).join(", ");
-    summary.innerHTML = `<span class="finding-title">${escapeHtml(finding.title)}</span>
-      <span class="badges">
-        <span class="badge ${finding.priority}">${escapeHtml(PRIORITY_LABEL[finding.priority] || finding.priority)}</span>
-        ${finding.run_status ? `<span class="badge">${escapeHtml(RUN_STATUS_LABEL[finding.run_status] || finding.run_status)}</span>` : ""}
-        ${finding.status !== "open" ? `<span class="badge">${finding.status === "fixed" ? "исправлено" : "исключено"}</span>` : ""}
-      </span>`;
-    details.append(summary);
-    const body = document.createElement("div");
-    body.className = "finding-body";
-    body.innerHTML = `
-      <p class="hint">Кому: ${escapeHtml(roleLabels || "—")} · Цель: <code>${escapeHtml(finding.target)}</code> · Уверенность: ${finding.confidence === "hypothesis" ? "гипотеза" : "подтверждено"}</p>
-      <p>${escapeHtml(finding.description)}</p>
-      <div class="label">Рекомендация</div>
-      <p>${escapeHtml(finding.recommendation)}</p>
-      <div class="label">Доказательство</div>
-      <pre>${escapeHtml(JSON.stringify(finding.evidence, null, 2).slice(0, 3000))}</pre>
-      <div class="row gap finding-actions"></div>`;
-    const actions = body.querySelector<HTMLDivElement>(".finding-actions")!;
-    const addAction = (label: string, status: string, cls = "secondary") => {
-      const button = document.createElement("button");
-      button.type = "button";
-      button.className = `btn ${cls} small`;
-      button.textContent = label;
-      button.addEventListener("click", async () => {
-        try {
-          await invoke("finding_set_status", { id: finding.id, status });
-          await loadFindings();
-          await refreshCounters();
-          await loadSessions();
-        } catch (error) {
-          toast(errorText(error), "error");
-        }
-      });
-      actions.append(button);
-    };
-    if (finding.status !== "fixed") addAction("Отметить исправленной", "fixed");
-    if (finding.status !== "ignored") addAction("Исключить", "ignored");
-    if (finding.status !== "open") addAction("Вернуть в работу", "open");
-    details.append(body);
-    list.append(details);
-  }
-}
-
-async function loadDocuments(): Promise<void> {
-  if (!STATE.session) {
-    el("documents-list").replaceChildren();
-    return;
-  }
-  let docs: DocumentRow[] = [];
-  try {
-    docs = await invoke<DocumentRow[]>("documents_list", { sessionId: STATE.session.id });
-  } catch (error) {
-    toast(errorText(error), "error");
-    return;
-  }
-  const list = el("documents-list");
-  list.replaceChildren();
-  if (docs.length === 0) {
-    const empty = document.createElement("p");
-    empty.className = "hint";
-    empty.textContent = "Документов пока нет. PDF появится после завершения аудита.";
-    list.append(empty);
-    return;
-  }
-  for (const doc of docs) {
-    const card = document.createElement("div");
-    card.className = "doc-card";
-    const filename = doc.path.split("/").pop() || doc.path;
-    card.innerHTML = `<div><strong>${escapeHtml(doc.title)}</strong>
-      <div class="hint">${escapeHtml(doc.format.toUpperCase())} · ${escapeHtml(formatDate(doc.created_at))} · ${escapeHtml(filename)}</div>
-      <div class="hint mono path-line">${escapeHtml(doc.path)}</div></div>`;
-    const actions = document.createElement("div");
-    actions.className = "row gap";
-    const choose = document.createElement("button");
-    choose.type = "button";
-    choose.className = "btn primary small";
-    choose.textContent = "Сохранить как…";
-    choose.addEventListener("click", async () => {
-      try {
-        let target: string | null = null;
-        try {
-          target = await save({ defaultPath: filename });
-        } catch {
-          target = null;
-        }
-        if (target === null) {
-          return;
-        }
-        const result = await invoke<{ saved_to: string }>("document_save_as", { documentId: doc.id, target });
-        toast(`Сохранено: ${result.saved_to}`);
-      } catch (error) {
-        toast(errorText(error), "error");
-      }
-    });
-    const desktop = document.createElement("button");
-    desktop.type = "button";
-    desktop.className = "btn secondary small";
-    desktop.textContent = "На рабочий стол";
-    desktop.addEventListener("click", async () => {
-      try {
-        const result = await invoke<{ saved_to: string }>("document_save_as", { documentId: doc.id, target: null });
-        toast(`Сохранено: ${result.saved_to}`);
-      } catch (error) {
-        toast(errorText(error), "error");
-      }
-    });
-    actions.append(choose, desktop);
-    card.append(actions);
-    list.append(card);
   }
 }
 
@@ -765,7 +751,6 @@ async function loadSettingsTab(): Promise<void> {
   option.value = s.model;
   option.textContent = s.model || "—";
   select.append(option);
-  el("pdf-default-dir").textContent = s.default_pdf_dir ? `PDF по умолчанию: ${s.default_pdf_dir}` : "PDF по умолчанию: Рабочий стол";
   el("skills-count").textContent = `${s.skills_count}`;
   await loadSkillsList();
   await loadWorkspaceFacts();
@@ -946,13 +931,12 @@ function bindUi(): void {
   el("onboarding-form").addEventListener("submit", (event) => void onboardingSubmit(event));
   el<HTMLSelectElement>("ob-model").addEventListener("change", () => applyContextFromSelect("ob-model", "ob-context"));
 
-  el("btn-new-session").addEventListener("click", () => {
-    const form = el("new-session-form");
-    form.hidden = !form.hidden;
-    if (!form.hidden) el<HTMLInputElement>("new-session-url").focus();
-  });
+  el("btn-new-session").addEventListener("click", () => openNewSessionForm());
+  el("btn-create-first").addEventListener("click", () => openNewSessionForm());
   el("new-session-cancel").addEventListener("click", () => {
-    el("new-session-form").hidden = true;
+    const form = el("new-session-form");
+    form.hidden = true;
+    form.classList.remove("attention");
   });
   el("new-session-form").addEventListener("submit", async (event) => {
     event.preventDefault();
@@ -964,7 +948,9 @@ function bindUi(): void {
     try {
       const session = await invoke<Session>("session_create", { url });
       el<HTMLInputElement>("new-session-url").value = "";
-      el("new-session-form").hidden = true;
+      const form = el("new-session-form");
+      form.hidden = true;
+      form.classList.remove("attention");
       await loadSessions();
       await selectSession(session);
       await sendMessage(`Сделай полный SEO-аудит сайта ${session.start_url}. Сначала вызови инструмент audit_start.`);
@@ -978,10 +964,15 @@ function bindUi(): void {
     event.preventDefault();
     const input = el<HTMLTextAreaElement>("chat-input");
     const text = input.value;
-    if (!text.trim()) return;
+    const attachments = [...STATE.pendingAttachments];
+    if (!text.trim() && attachments.length === 0) return;
+    if (!STATE.session || STATE.chatBusy || STATE.uploading) return;
     input.value = "";
-    void sendMessage(text);
+    STATE.pendingAttachments = [];
+    renderPendingAttachments();
+    void sendMessage(text, attachments);
   });
+  el("chat-attach").addEventListener("click", () => void attachFiles());
   el<HTMLTextAreaElement>("chat-input").addEventListener("keydown", (event) => {
     if (event.key === "Enter" && !event.shiftKey) {
       event.preventDefault();
@@ -1004,15 +995,6 @@ function bindUi(): void {
       toast(errorText(error), "error");
     }
   });
-
-  el("problems-status").addEventListener("change", () => void loadFindings());
-  el("problems-refresh").addEventListener("click", () => void loadFindings());
-  el("problems-pdf").addEventListener("click", () => {
-    if (!STATE.session) return;
-    switchTab("chat");
-    void sendMessage("Сформируй PDF-отчёт по последнему аудиту в этой сессии.");
-  });
-  el("documents-refresh").addEventListener("click", () => void loadDocuments());
 
   el("set-load-models").addEventListener("click", () => void settingsLoadModels());
   el("settings-form").addEventListener("submit", (event) => void settingsSubmit(event));
@@ -1051,6 +1033,8 @@ async function bootMain(): Promise<void> {
   await loadWorkspaceFacts();
   if (STATE.sessions.length > 0 && !STATE.session) {
     await selectSession(STATE.sessions[0]);
+  } else if (!STATE.session) {
+    updateEmptyState();
   }
   updateChatControls();
 }

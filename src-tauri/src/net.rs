@@ -50,19 +50,27 @@ fn blocked_hostname(host: &str) -> bool {
 }
 
 pub fn validate_url(raw: &str) -> Result<Url, AppError> {
-    let url = Url::parse(raw.trim()).map_err(|e| AppError::Http(format!("некорректный URL: {e}")))?;
+    let url =
+        Url::parse(raw.trim()).map_err(|e| AppError::Http(format!("некорректный URL: {e}")))?;
     if !matches!(url.scheme(), "http" | "https") {
-        return Err(AppError::Http(format!("разрешены только http/https: {}", url.scheme())));
+        return Err(AppError::Http(format!(
+            "разрешены только http/https: {}",
+            url.scheme()
+        )));
     }
     let host = url
         .host_str()
         .ok_or_else(|| AppError::Http("в URL нет хоста".into()))?;
     if blocked_hostname(host) {
-        return Err(AppError::Http(format!("адрес {host} ведёт во внутреннюю сеть")));
+        return Err(AppError::Http(format!(
+            "адрес {host} ведёт во внутреннюю сеть"
+        )));
     }
     if let Ok(ip) = host.trim_matches(['[', ']']).parse::<IpAddr>() {
         if !is_public_ip(ip) {
-            return Err(AppError::Http(format!("адрес {host} не является публичным")));
+            return Err(AppError::Http(format!(
+                "адрес {host} не является публичным"
+            )));
         }
     }
     Ok(url)
@@ -73,11 +81,15 @@ pub async fn assert_public_host(url: &Url) -> Result<(), AppError> {
         return Err(AppError::Http("в URL нет хоста".into()));
     };
     if blocked_hostname(host) {
-        return Err(AppError::Http(format!("адрес {host} ведёт во внутреннюю сеть")));
+        return Err(AppError::Http(format!(
+            "адрес {host} ведёт во внутреннюю сеть"
+        )));
     }
     if let Ok(ip) = host.trim_matches(['[', ']']).parse::<IpAddr>() {
         if !is_public_ip(ip) {
-            return Err(AppError::Http(format!("адрес {host} не является публичным")));
+            return Err(AppError::Http(format!(
+                "адрес {host} не является публичным"
+            )));
         }
         return Ok(());
     }
@@ -123,13 +135,6 @@ pub struct FetchResult {
 }
 
 impl FetchResult {
-    pub fn header(&self, name: &str) -> Option<&str> {
-        self.headers
-            .iter()
-            .find(|(key, _)| key.eq_ignore_ascii_case(name))
-            .map(|(_, value)| value.as_str())
-    }
-
     pub fn text_lossy(&self) -> String {
         String::from_utf8_lossy(&self.body).to_string()
     }
@@ -185,7 +190,10 @@ fn headers_for_profile(profile: UaProfile) -> HeaderMap {
             ("upgrade-insecure-requests", "1"),
         ];
         for (name, value) in pairs {
-            if let (Ok(name), Ok(value)) = (HeaderName::from_bytes(name.as_bytes()), HeaderValue::from_str(value)) {
+            if let (Ok(name), Ok(value)) = (
+                HeaderName::from_bytes(name.as_bytes()),
+                HeaderValue::from_str(value),
+            ) {
                 headers.insert(name, value);
             }
         }
@@ -203,7 +211,9 @@ pub async fn fetch_url(
     assert_public_host(&url).await?;
     let http = client(profile)?;
     let started = Instant::now();
-    let mut request = http.get(url.clone()).timeout(Duration::from_secs(timeout_secs.max(1)));
+    let mut request = http
+        .get(url.clone())
+        .timeout(Duration::from_secs(timeout_secs.max(1)));
     if profile == UaProfile::Browser {
         request = request.headers(headers_for_profile(profile));
     }
@@ -215,7 +225,10 @@ pub async fn fetch_url(
     let final_url = response.url().to_string();
     let mut headers = Vec::new();
     for (name, value) in response.headers() {
-        headers.push((name.as_str().to_string(), value.to_str().unwrap_or("").to_string()));
+        headers.push((
+            name.as_str().to_string(),
+            value.to_str().unwrap_or("").to_string(),
+        ));
     }
     let mut body = Vec::new();
     let mut truncated = false;
@@ -240,13 +253,14 @@ pub async fn fetch_url(
     })
 }
 
-pub async fn fetch_html(url: &str, timeout_secs: u64, max_bytes: usize) -> Result<(FetchResult, UaProfile), AppError> {
+pub async fn fetch_html(
+    url: &str,
+    timeout_secs: u64,
+    max_bytes: usize,
+) -> Result<(FetchResult, UaProfile), AppError> {
     let first = fetch_url(url, UaProfile::SelfUa, timeout_secs, max_bytes).await?;
     if needs_browser_profile(&first) {
         if let Ok(second) = fetch_url(url, UaProfile::Browser, timeout_secs, max_bytes).await {
-            if !needs_browser_profile(&second) {
-                return Ok((second, UaProfile::Browser));
-            }
             return Ok((second, UaProfile::Browser));
         }
     }

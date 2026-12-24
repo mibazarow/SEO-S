@@ -16,8 +16,14 @@ pub struct ParsedSkill {
 
 fn strip_quotes(value: &str) -> String {
     let value = value.trim();
-    let value = value.strip_prefix('"').and_then(|v| v.strip_suffix('"')).unwrap_or(value);
-    let value = value.strip_prefix('\'').and_then(|v| v.strip_suffix('\'')).unwrap_or(value);
+    let value = value
+        .strip_prefix('"')
+        .and_then(|v| v.strip_suffix('"'))
+        .unwrap_or(value);
+    let value = value
+        .strip_prefix('\'')
+        .and_then(|v| v.strip_suffix('\''))
+        .unwrap_or(value);
     value.trim().to_string()
 }
 
@@ -130,7 +136,8 @@ fn priority_for(name: &str, path: &Path) -> i64 {
     if lower.contains("yandex") || lower.contains("ru-seo") {
         priority += 100;
     }
-    if lower.contains("seo-audit") || lower.contains("technical-seo") || lower.contains("full-seo") {
+    if lower.contains("seo-audit") || lower.contains("technical-seo") || lower.contains("full-seo")
+    {
         priority += 50;
     }
     if lower.contains("kitful") || lower.contains("copywriter") || lower.contains("content") {
@@ -140,7 +147,11 @@ fn priority_for(name: &str, path: &Path) -> i64 {
 }
 
 /// Синхронизирует встроенные и пользовательские SKILL.md в БД.
-pub fn sync_skills(store: &Store, workarea: &Workarea, resource_root: Option<&Path>) -> Result<usize, AppError> {
+pub fn sync_skills(
+    store: &Store,
+    workarea: &Workarea,
+    resource_root: Option<&Path>,
+) -> Result<usize, AppError> {
     let mut files = Vec::new();
     if let Some(root) = resource_root {
         for candidate in [root.join("skills"), root.join("resources/skills")] {
@@ -224,6 +235,65 @@ pub fn catalog_text(store: &Store, max_chars: usize) -> String {
     out
 }
 
+/// Сжатая программа аудита по всем включённым скиллам: описание и пункты-заголовки.
+pub fn audit_playbook(store: &Store) -> String {
+    let Ok(skills) = store.list_skills(true) else {
+        return String::new();
+    };
+    let mut out = String::new();
+    for skill in skills {
+        let description: String = skill
+            .description
+            .replace('\n', " ")
+            .chars()
+            .take(260)
+            .collect();
+        out.push_str(&format!("\n### {}\n", skill.name));
+        if !description.trim().is_empty() {
+            out.push_str(&format!("Описание: {}\n", description.trim()));
+        }
+        if !skill.tags.trim().is_empty() {
+            out.push_str(&format!(
+                "Теги: {}\n",
+                skill.tags.chars().take(120).collect::<String>()
+            ));
+        }
+        if !skill.when_to_use.trim().is_empty() {
+            out.push_str(&format!(
+                "Когда применять: {}\n",
+                skill
+                    .when_to_use
+                    .replace('\n', " ")
+                    .chars()
+                    .take(220)
+                    .collect::<String>()
+            ));
+        }
+        let headings: Vec<String> = skill
+            .instructions
+            .lines()
+            .map(str::trim)
+            .filter(|line| line.starts_with('#'))
+            .map(|line| line.trim_start_matches('#').trim().to_string())
+            .filter(|line| !line.is_empty())
+            .collect();
+        if !headings.is_empty() {
+            let mut line = String::from("Пункты: ");
+            for heading in headings {
+                if line.chars().count() + heading.chars().count() > 900 {
+                    line.push('…');
+                    break;
+                }
+                line.push_str(&heading);
+                line.push_str("; ");
+            }
+            out.push_str(line.trim_end_matches(' '));
+            out.push('\n');
+        }
+    }
+    out
+}
+
 /// Читает файл-справочник внутри папки скилла (защита от path traversal).
 pub fn read_skill_file(skill: &SkillRow, file: &str) -> Result<String, AppError> {
     let source = PathBuf::from(&skill.source);
@@ -235,8 +305,12 @@ pub fn read_skill_file(skill: &SkillRow, file: &str) -> Result<String, AppError>
         return Err(AppError::Tool("недопустимый путь файла скилла".into()));
     }
     let target = base.join(&safe_name);
-    let canonical_base = base.canonicalize().map_err(|e| AppError::Tool(format!("папка скилла: {e}")))?;
-    let canonical_target = target.canonicalize().map_err(|e| AppError::Tool(format!("файл скилла: {e}")))?;
+    let canonical_base = base
+        .canonicalize()
+        .map_err(|e| AppError::Tool(format!("папка скилла: {e}")))?;
+    let canonical_target = target
+        .canonicalize()
+        .map_err(|e| AppError::Tool(format!("файл скилла: {e}")))?;
     if !canonical_target.starts_with(&canonical_base) {
         return Err(AppError::Tool("файл скилла вне папки скилла".into()));
     }
@@ -261,7 +335,9 @@ pub fn reference_files(skill: &SkillRow) -> Vec<String> {
                 stack.push(path);
             } else if let Ok(rel) = path.strip_prefix(dir) {
                 let rel = rel.to_string_lossy().replace('\\', "/");
-                if rel != "SKILL.md" && (rel.ends_with(".md") || rel.ends_with(".txt") || rel.ends_with(".json")) {
+                if rel != "SKILL.md"
+                    && (rel.ends_with(".md") || rel.ends_with(".txt") || rel.ends_with(".json"))
+                {
                     files.push(rel);
                 }
             }
@@ -272,10 +348,21 @@ pub fn reference_files(skill: &SkillRow) -> Vec<String> {
     files
 }
 
-pub fn save_user_skill(workarea: &Workarea, store: &Store, name: &str, content: &str) -> Result<SkillRow, AppError> {
+pub fn save_user_skill(
+    workarea: &Workarea,
+    store: &Store,
+    name: &str,
+    content: &str,
+) -> Result<SkillRow, AppError> {
     let slug: String = name
         .chars()
-        .map(|ch| if ch.is_ascii_alphanumeric() || ch == '-' || ch == '_' { ch } else { '-' })
+        .map(|ch| {
+            if ch.is_ascii_alphanumeric() || ch == '-' || ch == '_' {
+                ch
+            } else {
+                '-'
+            }
+        })
         .collect();
     let slug = slug.trim_matches('-');
     if slug.is_empty() {
@@ -326,12 +413,15 @@ mod tests {
         wa.ensure().unwrap();
         let store = Store::open(&wa.db_path(), &wa.backups_dir()).unwrap();
         let count = sync_skills(&store, &wa, None).unwrap();
-        assert_eq!(count, 171);
-        assert_eq!(store.count_skills().unwrap(), 171);
+        assert_eq!(count, 172);
+        assert_eq!(store.count_skills().unwrap(), 172);
         let found = store.search_skills("yandex", 10).unwrap();
         assert!(found.iter().any(|skill| skill.name == "yandex-seo"));
         let catalog = catalog_text(&store, 9000);
         assert!(catalog.contains("yandex-seo"));
+        let playbook = audit_playbook(&store);
+        assert!(playbook.contains("### yandex-seo"));
+        assert_eq!(playbook.matches("\n### ").count(), 172);
         let _ = std::fs::remove_dir_all(dir);
     }
 }

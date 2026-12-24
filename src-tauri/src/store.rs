@@ -8,7 +8,7 @@ use serde_json::Value;
 
 use crate::error::AppError;
 
-pub const SCHEMA_VERSION: i64 = 1;
+pub const SCHEMA_VERSION: i64 = 2;
 
 pub fn now_iso() -> String {
     time::OffsetDateTime::now_utc()
@@ -46,6 +46,8 @@ pub struct MessageRecord {
     pub tool_name: Option<String>,
     #[serde(default)]
     pub reasoning: Option<String>,
+    #[serde(default)]
+    pub attachments: Vec<DocumentRow>,
     pub created_at: String,
 }
 
@@ -318,7 +320,9 @@ impl Store {
     pub fn rename_session(&self, id: i64, title: &str) -> Result<Session, AppError> {
         let title = title.trim();
         if title.is_empty() {
-            return Err(AppError::State("название сессии не может быть пустым".into()));
+            return Err(AppError::State(
+                "название сессии не может быть пустым".into(),
+            ));
         }
         self.lock()?.execute(
             "UPDATE session SET title = ?1, updated_at = ?2 WHERE id = ?3",
@@ -345,6 +349,12 @@ impl Store {
 
     pub fn delete_session(&self, id: i64) -> Result<(), AppError> {
         let conn = self.lock()?;
+        conn.execute(
+            "DELETE FROM message_document
+             WHERE message_id IN (SELECT id FROM message WHERE session_id = ?1)
+                OR document_id IN (SELECT id FROM document WHERE session_id = ?1)",
+            [id],
+        )?;
         conn.execute(
             "DELETE FROM finding_run WHERE finding_id IN (SELECT id FROM finding WHERE session_id = ?1)",
             [id],
@@ -374,6 +384,7 @@ impl Store {
 
     // --- сообщения ---
 
+    #[allow(clippy::too_many_arguments)]
     pub fn add_message(
         &self,
         session_id: i64,
@@ -412,7 +423,11 @@ impl Store {
         .ok_or_else(|| AppError::State(format!("сообщение {id} не найдено")))
     }
 
-    pub fn recent_messages(&self, session_id: i64, limit: usize) -> Result<Vec<MessageRecord>, AppError> {
+    pub fn recent_messages(
+        &self,
+        session_id: i64,
+        limit: usize,
+    ) -> Result<Vec<MessageRecord>, AppError> {
         let conn = self.lock()?;
         let mut stmt = conn.prepare(
             "SELECT id, session_id, role, content, tool_calls, tool_call_id, tool_name, reasoning, created_at
@@ -425,7 +440,12 @@ impl Store {
         Ok(rows)
     }
 
-    pub fn messages_after(&self, session_id: i64, after_id: i64, limit: usize) -> Result<Vec<MessageRecord>, AppError> {
+    pub fn messages_after(
+        &self,
+        session_id: i64,
+        after_id: i64,
+        limit: usize,
+    ) -> Result<Vec<MessageRecord>, AppError> {
         let conn = self.lock()?;
         let mut stmt = conn.prepare(
             "SELECT id, session_id, role, content, tool_calls, tool_call_id, tool_name, reasoning, created_at
@@ -707,7 +727,9 @@ impl Store {
 
     pub fn set_finding_status(&self, id: i64, status: &str) -> Result<Finding, AppError> {
         if !matches!(status, "open" | "fixed" | "ignored") {
-            return Err(AppError::State(format!("недопустимый статус находки: {status}")));
+            return Err(AppError::State(format!(
+                "недопустимый статус находки: {status}"
+            )));
         }
         self.lock()?.execute(
             "UPDATE finding SET status = ?1, updated_at = ?2 WHERE id = ?3",
@@ -805,6 +827,65 @@ impl Store {
         self.get_document(id)
     }
 
+    pub fn add_uploaded_document(
+        &self,
+        session_id: i64,
+        format: &str,
+        title: &str,
+        path: &str,
+        extracted_text: &str,
+    ) -> Result<DocumentRow, AppError> {
+        let conn = self.lock()?;
+        conn.execute(
+            "INSERT INTO document (session_id, audit_id, kind, format, title, path, created_at, extracted_text)
+             VALUES (?1, NULL, 'upload', ?2, ?3, ?4, ?5, ?6)",
+            params![
+                session_id,
+                format,
+                title,
+                path,
+                now_iso(),
+                extracted_text
+            ],
+        )?;
+        let id = conn.last_insert_rowid();
+        drop(conn);
+        self.get_document(id)
+    }
+
+    pub fn get_document_text(&self, id: i64) -> Result<Option<String>, AppError> {
+        Ok(self
+            .lock()?
+            .query_row(
+                "SELECT extracted_text FROM document WHERE id = ?1",
+                [id],
+                |row| row.get(0),
+            )
+            .optional()?
+            .flatten())
+    }
+
+    pub fn attach_document(&self, message_id: i64, document_id: i64) -> Result<(), AppError> {
+        self.lock()?.execute(
+            "INSERT OR IGNORE INTO message_document (message_id, document_id) VALUES (?1, ?2)",
+            params![message_id, document_id],
+        )?;
+        Ok(())
+    }
+
+    pub fn message_documents(&self, message_id: i64) -> Result<Vec<DocumentRow>, AppError> {
+        let conn = self.lock()?;
+        let mut stmt = conn.prepare(
+            "SELECT d.id, d.session_id, d.audit_id, d.kind, d.format, d.title, d.path, d.created_at
+             FROM document d JOIN message_document md ON md.document_id = d.id
+             WHERE md.message_id = ?1 ORDER BY d.id",
+        )?;
+        let rows = stmt
+            .query_map([message_id], map_document)?
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(rows)
+    }
+
     pub fn get_document(&self, id: i64) -> Result<DocumentRow, AppError> {
         let conn = self.lock()?;
         conn.query_row(
@@ -830,6 +911,7 @@ impl Store {
 
     // --- скиллы ---
 
+    #[allow(clippy::too_many_arguments)]
     pub fn upsert_skill(
         &self,
         name: &str,
@@ -910,7 +992,8 @@ impl Store {
     }
 
     pub fn delete_skill(&self, id: i64) -> Result<(), AppError> {
-        self.lock()?.execute("DELETE FROM skill WHERE id = ?1", [id])?;
+        self.lock()?
+            .execute("DELETE FROM skill WHERE id = ?1", [id])?;
         Ok(())
     }
 
@@ -953,7 +1036,12 @@ impl Store {
         Ok(rows)
     }
 
-    pub fn search_memory(&self, session_id: i64, query: &str, limit: usize) -> Result<Vec<MemoryRow>, AppError> {
+    pub fn search_memory(
+        &self,
+        session_id: i64,
+        query: &str,
+        limit: usize,
+    ) -> Result<Vec<MemoryRow>, AppError> {
         let conn = self.lock()?;
         let like = format!("%{}%", query.trim().to_lowercase());
         let mut stmt = conn.prepare(
@@ -990,18 +1078,7 @@ impl Store {
         Ok(conn.query_row(
             "SELECT id, audit_id, session_id, kind, path, size, hash, created_at FROM artifact WHERE id = ?1",
             [id],
-            |row| {
-                Ok(ArtifactRow {
-                    id: row.get(0)?,
-                    audit_id: row.get(1)?,
-                    session_id: row.get(2)?,
-                    kind: row.get(3)?,
-                    path: row.get(4)?,
-                    size: row.get(5)?,
-                    hash: row.get(6)?,
-                    created_at: row.get(7)?,
-                })
-            },
+            map_artifact,
         )?)
     }
 
@@ -1010,24 +1087,18 @@ impl Store {
         conn.query_row(
             "SELECT id, audit_id, session_id, kind, path, size, hash, created_at FROM artifact WHERE id = ?1",
             [id],
-            |row| {
-                Ok(ArtifactRow {
-                    id: row.get(0)?,
-                    audit_id: row.get(1)?,
-                    session_id: row.get(2)?,
-                    kind: row.get(3)?,
-                    path: row.get(4)?,
-                    size: row.get(5)?,
-                    hash: row.get(6)?,
-                    created_at: row.get(7)?,
-                })
-            },
+            map_artifact,
         )
         .optional()?
         .ok_or_else(|| AppError::State(format!("артефакт {id} не найден")))
     }
 
-    pub fn search_artifacts(&self, session_id: i64, query: &str, limit: usize) -> Result<Vec<ArtifactRow>, AppError> {
+    pub fn search_artifacts(
+        &self,
+        session_id: i64,
+        query: &str,
+        limit: usize,
+    ) -> Result<Vec<ArtifactRow>, AppError> {
         let conn = self.lock()?;
         let like = format!("%{}%", query.trim().to_lowercase());
         let mut stmt = conn.prepare(
@@ -1036,18 +1107,7 @@ impl Store {
              ORDER BY id DESC LIMIT ?3",
         )?;
         let rows = stmt
-            .query_map(params![session_id, like, limit as i64], |row| {
-                Ok(ArtifactRow {
-                    id: row.get(0)?,
-                    audit_id: row.get(1)?,
-                    session_id: row.get(2)?,
-                    kind: row.get(3)?,
-                    path: row.get(4)?,
-                    size: row.get(5)?,
-                    hash: row.get(6)?,
-                    created_at: row.get(7)?,
-                })
-            })?
+            .query_map(params![session_id, like, limit as i64], map_artifact)?
             .collect::<Result<Vec<_>, _>>()?;
         Ok(rows)
     }
@@ -1083,7 +1143,12 @@ impl Store {
 
     // --- задачи и журнал ---
 
-    pub fn create_task(&self, session_id: i64, kind: &str, prompt: &str) -> Result<TaskRow, AppError> {
+    pub fn create_task(
+        &self,
+        session_id: i64,
+        kind: &str,
+        prompt: &str,
+    ) -> Result<TaskRow, AppError> {
         let conn = self.lock()?;
         conn.execute(
             "INSERT INTO task (session_id, status, kind, prompt, started_at) VALUES (?1, 'running', ?2, ?3, ?4)",
@@ -1127,7 +1192,13 @@ impl Store {
         Ok(())
     }
 
-    pub fn log_action(&self, actor: &str, action: &str, target: &str, result: &str) -> Result<(), AppError> {
+    pub fn log_action(
+        &self,
+        actor: &str,
+        action: &str,
+        target: &str,
+        result: &str,
+    ) -> Result<(), AppError> {
         self.lock()?.execute(
             "INSERT INTO audit_log (actor, action, target, result, created_at) VALUES (?1, ?2, ?3, ?4, ?5)",
             params![actor, action, target, result, now_iso()],
@@ -1256,6 +1327,19 @@ fn migrate(conn: &mut Connection) -> Result<(), AppError> {
         )?;
         tx.commit()?;
     }
+    if version < 2 {
+        let tx = conn.transaction()?;
+        tx.execute_batch(
+            "ALTER TABLE document ADD COLUMN extracted_text TEXT;
+             CREATE TABLE message_document (
+                message_id INTEGER NOT NULL, document_id INTEGER NOT NULL,
+                PRIMARY KEY (message_id, document_id)
+             );
+             CREATE INDEX idx_message_document_message ON message_document(message_id);
+             PRAGMA user_version = 2;",
+        )?;
+        tx.commit()?;
+    }
     Ok(())
 }
 
@@ -1283,6 +1367,7 @@ fn map_message(row: &Row<'_>) -> rusqlite::Result<MessageRecord> {
         tool_call_id: row.get(5)?,
         tool_name: row.get(6)?,
         reasoning: row.get(7)?,
+        attachments: Vec::new(),
         created_at: row.get(8)?,
     })
 }
@@ -1372,6 +1457,19 @@ fn map_memory(row: &Row<'_>) -> rusqlite::Result<MemoryRow> {
     })
 }
 
+fn map_artifact(row: &Row<'_>) -> rusqlite::Result<ArtifactRow> {
+    Ok(ArtifactRow {
+        id: row.get(0)?,
+        audit_id: row.get(1)?,
+        session_id: row.get(2)?,
+        kind: row.get(3)?,
+        path: row.get(4)?,
+        size: row.get(5)?,
+        hash: row.get(6)?,
+        created_at: row.get(7)?,
+    })
+}
+
 fn map_task(row: &Row<'_>) -> rusqlite::Result<TaskRow> {
     Ok(TaskRow {
         id: row.get(0)?,
@@ -1391,10 +1489,19 @@ mod tests {
     use super::*;
 
     fn temp_store() -> (Store, std::path::PathBuf) {
-        let dir = std::env::temp_dir().join(format!("seo-s-test-{}", std::process::id()));
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        static NEXT: AtomicUsize = AtomicUsize::new(0);
+        let dir = std::env::temp_dir().join(format!(
+            "seo-s-test-{}-{}",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::SeqCst)
+        ));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
-        (Store::open(&dir.join("app.db"), &dir.join("backups")).unwrap(), dir)
+        (
+            Store::open(&dir.join("app.db"), &dir.join("backups")).unwrap(),
+            dir,
+        )
     }
 
     #[test]
@@ -1417,16 +1524,103 @@ mod tests {
             assignees: vec!["copywriter".into(), "programmer".into()],
             confidence: "confirmed".into(),
         };
-        let saved = store.insert_finding(session.id, audit.id, &finding).unwrap();
+        let saved = store
+            .insert_finding(session.id, audit.id, &finding)
+            .unwrap();
         store.set_finding_run(saved.id, audit.id, "new").unwrap();
-        let listed = store.list_findings(session.id, Some(audit.id), None).unwrap();
+        let listed = store
+            .list_findings(session.id, Some(audit.id), None)
+            .unwrap();
         assert_eq!(listed.len(), 1);
         assert_eq!(listed[0].assignees.len(), 2);
         assert_eq!(listed[0].run_status.as_deref(), Some("new"));
         store.set_finding_status(saved.id, "ignored").unwrap();
-        assert_eq!(store.list_findings(session.id, None, None).unwrap()[0].status, "ignored");
-        let docs = store.add_document(session.id, Some(audit.id), "audit", "pdf", "Отчёт", "/tmp/a.pdf").unwrap();
+        assert_eq!(
+            store.list_findings(session.id, None, None).unwrap()[0].status,
+            "ignored"
+        );
+        let docs = store
+            .add_document(
+                session.id,
+                Some(audit.id),
+                "audit",
+                "pdf",
+                "Отчёт",
+                "/tmp/a.pdf",
+            )
+            .unwrap();
         assert_eq!(store.list_documents(session.id).unwrap()[0].id, docs.id);
+        store.delete_session(session.id).unwrap();
+        assert!(store.list_sessions().unwrap().is_empty());
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn migrates_v1_database_to_attachments() {
+        let dir = std::env::temp_dir().join(format!(
+            "seo-s-migrate-test-{}-{}",
+            std::process::id(),
+            now_iso().replace(':', "-")
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let db = dir.join("app.db");
+        {
+            let conn = Connection::open(&db).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE document (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT, session_id INTEGER NOT NULL,
+                    audit_id INTEGER, kind TEXT NOT NULL, format TEXT NOT NULL DEFAULT 'pdf',
+                    title TEXT NOT NULL, path TEXT NOT NULL, created_at TEXT NOT NULL
+                 );
+                 CREATE TABLE message (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT, session_id INTEGER NOT NULL,
+                    role TEXT NOT NULL, content TEXT NOT NULL DEFAULT '',
+                    tool_calls TEXT, tool_call_id TEXT, tool_name TEXT, reasoning TEXT,
+                    created_at TEXT NOT NULL
+                 );
+                 PRAGMA user_version = 1;",
+            )
+            .unwrap();
+        }
+        let store = Store::open(&db, &dir.join("backups")).unwrap();
+        assert_eq!(store.schema_version().unwrap(), 2);
+        let doc = store
+            .add_uploaded_document(1, "txt", "a.txt", "/tmp/a.txt", "текст")
+            .unwrap();
+        assert_eq!(doc.kind, "upload");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn uploads_attach_to_multiple_messages() {
+        let (store, dir) = temp_store();
+        let session = store
+            .create_session("example.com", "example.com", "https://example.com")
+            .unwrap();
+        let doc = store
+            .add_uploaded_document(
+                session.id,
+                "pdf",
+                "audit.pdf",
+                "/tmp/audit.pdf",
+                "готовый текст",
+            )
+            .unwrap();
+        assert_eq!(
+            store.get_document_text(doc.id).unwrap().as_deref(),
+            Some("готовый текст")
+        );
+        let first = store
+            .add_message(session.id, "user", "разбери", None, None, None, None)
+            .unwrap();
+        let second = store
+            .add_message(session.id, "assistant", "вот файл", None, None, None, None)
+            .unwrap();
+        store.attach_document(first.id, doc.id).unwrap();
+        store.attach_document(second.id, doc.id).unwrap();
+        assert_eq!(store.message_documents(first.id).unwrap().len(), 1);
+        assert_eq!(store.message_documents(second.id).unwrap()[0].id, doc.id);
         store.delete_session(session.id).unwrap();
         assert!(store.list_sessions().unwrap().is_empty());
         let _ = std::fs::remove_dir_all(dir);

@@ -18,8 +18,10 @@
 | `seo-skills-kitful/` | [Kitful/seo-skills](https://github.com/Kitful/seo-skills) | MIT | 22 | Контент и копирайтинг: brief, статья без «ИИ-следа», title, описание товара, FAQ, перелинковка, обновление контента. |
 | `claude-seo-skills-jakelabate/` | [JakeLabate/Claude-SEO-Skills](https://github.com/JakeLabate/Claude-SEO-Skills) | MIT | 20 | Детальные технические аудиты с чек-листами и обоснованиями: canonical, meta, schema, sitemap, robots, редиректы, заголовки, CWV, soft-404, каннибализация. |
 | `claude-seo-skills-socialscript/` | [social-script/claude-seo-skills](https://github.com/social-script/claude-seo-skills) | MIT | 2 | Контент под Google и AI-ответы + правила веб-копирайтинга (тон, боли клиента, заголовки, CTA, без выдуманных фактов). |
+| `seo-s-report-pdf/` | собственный скилл SEO-S | — | 1 | Печатная вёрстка и редактура PDF-отчётов: спокойный документный стиль, A4, типографика, структура и читаемость без визуального шума. |
 
-Итого: **171 файл `SKILL.md`**. В каждой папке сохранён оригинальный `LICENSE`.
+Итого: **172 файла `SKILL.md`**: 171 из открытых репозиториев (в каждой папке
+сохранён оригинальный `LICENSE`) и 1 собственный скилл `seo-s-report-pdf`.
 
 ## Что вырезано при копировании
 

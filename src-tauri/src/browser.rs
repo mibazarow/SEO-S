@@ -37,13 +37,24 @@ fn candidate_paths() -> Vec<PathBuf> {
     }
     #[cfg(target_os = "windows")]
     {
-        candidates.push(PathBuf::from(r"C:\Program Files\Google\Chrome\Application\chrome.exe"));
-        candidates.push(PathBuf::from(r"C:\Program Files (x86)\Google\Chrome\Application\chrome.exe"));
-        candidates.push(PathBuf::from(r"C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe"));
+        candidates.push(PathBuf::from(
+            r"C:\Program Files\Google\Chrome\Application\chrome.exe",
+        ));
+        candidates.push(PathBuf::from(
+            r"C:\Program Files (x86)\Google\Chrome\Application\chrome.exe",
+        ));
+        candidates.push(PathBuf::from(
+            r"C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe",
+        ));
     }
     #[cfg(target_os = "linux")]
     {
-        for bin in ["google-chrome", "chromium", "chromium-browser", "microsoft-edge"] {
+        for bin in [
+            "google-chrome",
+            "chromium",
+            "chromium-browser",
+            "microsoft-edge",
+        ] {
             if let Ok(output) = std::process::Command::new("which").arg(bin).output() {
                 if output.status.success() {
                     let path = String::from_utf8_lossy(&output.stdout).trim().to_string();
@@ -99,7 +110,10 @@ fn launch() -> Result<Browser, AppError> {
     Browser::new(options).map_err(|e| AppError::Tool(format!("Chrome не запускается: {e}")))
 }
 
-fn navigate(browser: &Browser, url: &str) -> Result<std::sync::Arc<headless_chrome::Tab>, AppError> {
+fn navigate(
+    browser: &Browser,
+    url: &str,
+) -> Result<std::sync::Arc<headless_chrome::Tab>, AppError> {
     let parsed = crate::net::validate_url(url)?;
     let tab = browser
         .new_tab()
@@ -158,7 +172,11 @@ pub struct BrowserMetrics {
     pub data: Value,
 }
 
-pub fn fetch_page(url: &str, selector: Option<&str>, want_html: bool) -> Result<BrowserPage, AppError> {
+pub fn fetch_page(
+    url: &str,
+    selector: Option<&str>,
+    want_html: bool,
+) -> Result<BrowserPage, AppError> {
     let browser = launch()?;
     let tab = navigate(&browser, url)?;
     let title = tab.get_title().ok();
@@ -187,7 +205,12 @@ pub fn fetch_page(url: &str, selector: Option<&str>, want_html: bool) -> Result<
                     .ok()
                     .and_then(|body| body.get_inner_text().ok())
                     .map(|text| text.chars().take(20_000).collect::<String>());
-                (body, Some(format!("селектор {selector} не найден; возвращён текст body")))
+                (
+                    body,
+                    Some(format!(
+                        "селектор {selector} не найден; возвращён текст body"
+                    )),
+                )
             }
         }
     } else {
@@ -208,11 +231,20 @@ pub fn fetch_page(url: &str, selector: Option<&str>, want_html: bool) -> Result<
     })
 }
 
-pub fn screenshot(url: &str, target: &Path, full_page: bool) -> Result<BrowserScreenshot, AppError> {
+pub fn screenshot(
+    url: &str,
+    target: &Path,
+    full_page: bool,
+) -> Result<BrowserScreenshot, AppError> {
     let browser = launch()?;
     let tab = navigate(&browser, url)?;
     let png = tab
-        .capture_screenshot(Page::CaptureScreenshotFormatOption::Png, None, None, full_page)
+        .capture_screenshot(
+            Page::CaptureScreenshotFormatOption::Png,
+            None,
+            None,
+            full_page,
+        )
         .map_err(|e| AppError::Tool(format!("скриншот не получен: {e}")))?;
     if let Some(parent) = target.parent() {
         fs::create_dir_all(parent)?;
@@ -235,7 +267,8 @@ pub fn metrics(url: &str) -> Result<BrowserMetrics, AppError> {
         .map_err(|e| AppError::Tool(format!("замер не выполнен: {e}")))?;
     let raw = remote_value(&result);
     let text = raw.as_str().unwrap_or("{}");
-    let data: Value = serde_json::from_str(text).unwrap_or_else(|_| serde_json::json!({ "raw": text }));
+    let data: Value =
+        serde_json::from_str(text).unwrap_or_else(|_| serde_json::json!({ "raw": text }));
     Ok(BrowserMetrics {
         url: url.to_string(),
         data,
@@ -255,6 +288,13 @@ pub fn html_to_pdf(html: &str) -> Result<Vec<u8>, AppError> {
     tab.evaluate(&script, true)
         .map_err(|e| AppError::Tool(format!("HTML не загружен: {e}")))?;
     std::thread::sleep(Duration::from_millis(300));
-    tab.print_to_pdf(None)
+    let options = headless_chrome::types::PrintToPdfOptions {
+        paper_width: Some(8.27),
+        paper_height: Some(11.69),
+        print_background: Some(true),
+        prefer_css_page_size: Some(true),
+        ..Default::default()
+    };
+    tab.print_to_pdf(Some(options))
         .map_err(|e| AppError::Tool(format!("PDF не создан: {e}")))
 }

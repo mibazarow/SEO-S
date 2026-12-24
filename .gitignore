@@ -6,3 +6,4 @@ src-tauri/gen/
 *.log
 src-tauri/resources/browser/chrome-headless-shell-*/
 src-tauri/resources/scrapling/scrapling-mcp*
+src-tauri/resources/scrapling/browsers/

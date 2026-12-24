@@ -3,7 +3,7 @@ use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, Command, Stdio};
 use std::sync::mpsc::{self, Receiver};
-use std::sync::Mutex;
+use std::sync::{Mutex, OnceLock};
 use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
@@ -20,7 +20,6 @@ pub struct McpToolInfo {
 }
 
 pub struct StdioMcp {
-    pub command: String,
     child: Child,
     stdin: ChildStdin,
     rx: Receiver<String>,
@@ -28,12 +27,21 @@ pub struct StdioMcp {
 }
 
 impl StdioMcp {
-    pub fn start(command: &str, args: &[String]) -> Result<Self, AppError> {
-        let mut child = Command::new(command)
+    pub fn start_with_env(
+        command: &str,
+        args: &[String],
+        envs: &[(String, String)],
+    ) -> Result<Self, AppError> {
+        let mut process = Command::new(command);
+        process
             .args(args)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
-            .stderr(Stdio::null())
+            .stderr(Stdio::null());
+        for (key, value) in envs {
+            process.env(key, value);
+        }
+        let mut child = process
             .spawn()
             .map_err(|e| AppError::Tool(format!("MCP-сервер {command} не запущен: {e}")))?;
         let stdin = child
@@ -62,7 +70,6 @@ impl StdioMcp {
             })
             .ok();
         let mut client = Self {
-            command: command.to_string(),
             child,
             stdin,
             rx,
@@ -118,7 +125,10 @@ impl StdioMcp {
             if let Some(error) = value.get("error") {
                 return Err(AppError::Tool(format!(
                     "MCP {method}: {}",
-                    error.get("message").and_then(Value::as_str).unwrap_or("ошибка")
+                    error
+                        .get("message")
+                        .and_then(Value::as_str)
+                        .unwrap_or("ошибка")
                 )));
             }
             return Ok(value.get("result").cloned().unwrap_or(Value::Null));
@@ -135,7 +145,11 @@ impl StdioMcp {
         Ok(tools
             .into_iter()
             .map(|tool| McpToolInfo {
-                name: tool.get("name").and_then(Value::as_str).unwrap_or("").to_string(),
+                name: tool
+                    .get("name")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_string(),
                 description: tool
                     .get("description")
                     .and_then(Value::as_str)
@@ -148,10 +162,6 @@ impl StdioMcp {
             })
             .collect())
     }
-
-    pub fn call_tool(&mut self, name: &str, arguments: Value) -> Result<Value, AppError> {
-        self.request("tools/call", json!({ "name": name, "arguments": arguments }))
-    }
 }
 
 impl Drop for StdioMcp {
@@ -159,6 +169,27 @@ impl Drop for StdioMcp {
         let _ = self.child.kill();
         let _ = self.child.wait();
     }
+}
+
+static SCRAPLING_PATH: OnceLock<PathBuf> = OnceLock::new();
+static SCRAPLING_BROWSERS_PATH: OnceLock<PathBuf> = OnceLock::new();
+
+pub fn set_scrapling_path(path: PathBuf) {
+    let _ = SCRAPLING_PATH.set(path);
+}
+
+pub fn set_scrapling_browsers_path(path: PathBuf) {
+    let _ = SCRAPLING_BROWSERS_PATH.set(path);
+}
+
+pub fn scrapling_browsers_path() -> Option<PathBuf> {
+    if let Some(path) = SCRAPLING_BROWSERS_PATH.get() {
+        if path.is_dir() {
+            return Some(path.clone());
+        }
+    }
+    let dev = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("resources/scrapling/browsers");
+    dev.is_dir().then_some(dev)
 }
 
 pub fn scrapling_path(workarea: &Workarea) -> Option<PathBuf> {
@@ -176,6 +207,11 @@ pub fn scrapling_path(workarea: &Workarea) -> Option<PathBuf> {
             return Some(path);
         }
     }
+    if let Some(path) = SCRAPLING_PATH.get() {
+        if path.is_file() {
+            return Some(path.clone());
+        }
+    }
     let manifest = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
     let bundled = manifest.join("resources/scrapling");
     for name in ["scrapling-mcp", "scrapling-mcp.exe"] {
@@ -184,7 +220,10 @@ pub fn scrapling_path(workarea: &Workarea) -> Option<PathBuf> {
             return Some(candidate);
         }
     }
-    if let Ok(output) = std::process::Command::new("which").arg("scrapling-mcp").output() {
+    if let Ok(output) = std::process::Command::new("which")
+        .arg("scrapling-mcp")
+        .output()
+    {
         if output.status.success() {
             let path = PathBuf::from(String::from_utf8_lossy(&output.stdout).trim());
             if path.is_file() {
@@ -192,18 +231,18 @@ pub fn scrapling_path(workarea: &Workarea) -> Option<PathBuf> {
             }
         }
     }
-    // Локальная dev-установка владельца (не обязательна для работы приложения).
-    for candidate in [
-        PathBuf::from("/Users/mb/Documents/MCP_SERVERS_LOCAL/scrapper.mcp/.venv/bin/scrapling-mcp"),
-        dirs::home_dir()
-            .unwrap_or_default()
-            .join("Documents/MCP_SERVERS_LOCAL/scrapper.mcp/.venv/bin/scrapling-mcp"),
-    ] {
-        if candidate.is_file() {
-            return Some(candidate);
-        }
-    }
     None
+}
+
+fn start_scrapling(path: &Path) -> Result<StdioMcp, AppError> {
+    let mut envs = Vec::new();
+    if let Some(browsers) = scrapling_browsers_path() {
+        envs.push((
+            "PLAYWRIGHT_BROWSERS_PATH".to_string(),
+            browsers.to_string_lossy().to_string(),
+        ));
+    }
+    StdioMcp::start_with_env(&path.to_string_lossy(), &[], &envs)
 }
 
 pub struct McpManager {
@@ -217,7 +256,12 @@ impl McpManager {
         }
     }
 
-    pub fn scrapling_request(&self, workarea: &Workarea, method: &str, params: Value) -> Result<Value, AppError> {
+    pub fn scrapling_request(
+        &self,
+        workarea: &Workarea,
+        method: &str,
+        params: Value,
+    ) -> Result<Value, AppError> {
         let mut guard = self
             .scrapling
             .lock()
@@ -228,7 +272,7 @@ impl McpManager {
                     "встроенный MCP Scrapling не найден: положите sidecar в resources/scrapling или укажите путь в настройках".into(),
                 )
             })?;
-            let client = StdioMcp::start(&path.to_string_lossy(), &[])?;
+            let client = start_scrapling(&path)?;
             *guard = Some(client);
         }
         let client = guard.as_mut().unwrap();
@@ -246,16 +290,24 @@ impl McpManager {
             .lock()
             .map_err(|_| AppError::Tool("MCP Scrapling заблокирован".into()))?;
         if guard.is_none() {
-            let path = scrapling_path(workarea).ok_or_else(|| {
-                AppError::Tool("встроенный MCP Scrapling не найден".into())
-            })?;
-            *guard = Some(StdioMcp::start(&path.to_string_lossy(), &[])?);
+            let path = scrapling_path(workarea)
+                .ok_or_else(|| AppError::Tool("встроенный MCP Scrapling не найден".into()))?;
+            *guard = Some(start_scrapling(&path)?);
         }
         guard.as_mut().unwrap().list_tools()
     }
 
-    pub fn scrapling_call(&self, workarea: &Workarea, name: &str, arguments: Value) -> Result<Value, AppError> {
-        let result = self.scrapling_request(workarea, "tools/call", json!({ "name": name, "arguments": arguments }))?;
+    pub fn scrapling_call(
+        &self,
+        workarea: &Workarea,
+        name: &str,
+        arguments: Value,
+    ) -> Result<Value, AppError> {
+        let result = self.scrapling_request(
+            workarea,
+            "tools/call",
+            json!({ "name": name, "arguments": arguments }),
+        )?;
         Ok(result)
     }
 }
@@ -283,7 +335,11 @@ pub fn mcp_result_text(result: &Value) -> String {
 }
 
 /// Запасной путь для защищённых сайтов: пробуем Scrapling MCP.
-pub fn scrapling_fetch_once(manager: &McpManager, workarea: &Workarea, url: &str) -> Result<String, AppError> {
+pub fn scrapling_fetch_once(
+    manager: &McpManager,
+    workarea: &Workarea,
+    url: &str,
+) -> Result<String, AppError> {
     let arguments = json!({
         "url": url,
         "solve_cloudflare": true,
@@ -352,7 +408,10 @@ pub async fn http_mcp_request(
             return Err(AppError::Tool(format!(
                 "MCP {}: {}",
                 server.name,
-                error.get("message").and_then(Value::as_str).unwrap_or("ошибка")
+                error
+                    .get("message")
+                    .and_then(Value::as_str)
+                    .unwrap_or("ошибка")
             )));
         }
         return Ok(value.get("result").cloned().unwrap_or(Value::Null));
@@ -361,7 +420,7 @@ pub async fn http_mcp_request(
     for line in text.lines() {
         if let Some(data) = line.trim().strip_prefix("data:") {
             if let Ok(value) = serde_json::from_str::<Value>(data.trim()) {
-                if let Some(error) = value.get("error") {
+                if value.get("error").is_some() {
                     return Err(AppError::Tool(format!("MCP {}: ошибка", server.name)));
                 }
                 return Ok(value.get("result").cloned().unwrap_or(Value::Null));
@@ -376,11 +435,9 @@ pub async fn http_mcp_request(
 }
 
 pub fn find_server(workarea: &Workarea, name: &str) -> Option<UserMcpServer> {
-    user_servers(workarea).into_iter().find(|server| server.name == name)
-}
-
-pub fn path_exists(path: &Path) -> bool {
-    path.is_file()
+    user_servers(workarea)
+        .into_iter()
+        .find(|server| server.name == name)
 }
 
 #[cfg(test)]
